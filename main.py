@@ -4564,8 +4564,13 @@ def _build_employee_whiteboard_data(
     # ===== 4. 顶部概览 =====
     reached_store_count = len([row for row in store_rows if row["is_reached"]])
     employee_store_reached_count = len([row for row in employee_store_rows if row["is_reached"]])
-    # 顶部“本月总订单量”维持原白板总口径；仅门店对比模块收窄为常规单 + 溢出单。
-    total_actual_orders = len(month_games)
+    # 顶部“本月总订单量”与门店目标口径一致，仅统计私域订单（常规单 + 溢出单）。
+    total_actual_orders = sum(
+        1
+        for game in month_games
+        if (_normalize_text(game.record_source) or FORMED_SOURCE_NORMAL)
+        in {FORMED_SOURCE_NORMAL, FORMED_SOURCE_OVERFLOW}
+    )
     total_target_orders = sum(row["target_order_count"] for row in store_rows)
 
     return {
@@ -28149,8 +28154,8 @@ async def schedule_page(
     shift_options = SHIFT_OPTIONS
     shift_label = {k: v for k, v in shift_options}
 
-    # 年份下拉（最近 5 年）
-    year_options = list(range(today.year - 4, today.year + 1))
+    # 年份下拉：保留原有历史年份，并允许提前编排下一年的班次
+    year_options = list(range(today.year - 4, today.year + 2))
     mobile_handover_rule_payloads = [
         _mobile_handover_rule_payload(rule)
         for rule in session.exec(
