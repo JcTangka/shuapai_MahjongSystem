@@ -27,3 +27,6 @@ Thumbs.db
 .env
 .env.*
 *.log
+
+# Private migration backups
+backups/

@@ -12,7 +12,7 @@
         <h4 class="mb-1 fw-bold text-danger">
             <i class="bi bi-shield-slash"></i> 品牌黑名单
         </h4>
-        <div class="text-secondary small">全门店统一生效，店长仅可查看，超级管理员可新增/编辑/撤销。</div>
+        <div class="text-secondary small">全品牌统一生效，自动限制到期解封；仅管理员可提前解封。人工黑名单与投诉限制分别保留历史。</div>
     </div>
 
     {% if current_user.role == "admin" %}
@@ -32,7 +32,7 @@
             <label class="form-label fw-bold">状态</label>
             <select class="form-select" name="status_filter">
                 <option value="active" {% if status_filter == 'active' %}selected{% endif %}>生效中</option>
-                <option value="revoked" {% if status_filter == 'revoked' %}selected{% endif %}>已撤销</option>
+                <option value="revoked" {% if status_filter == 'revoked' %}selected{% endif %}>已失效/解封</option>
                 <option value="all" {% if status_filter == 'all' %}selected{% endif %}>全部</option>
             </select>
         </div>
@@ -60,7 +60,7 @@
                         <div class="d-flex align-items-center gap-2 mb-2">
                             <span class="fw-bold fs-5">{{ item.nickname }}{% if item_is_exempt %} · 免押{% endif %}</span>
                             <span class="badge {% if item.is_active %}bg-danger{% else %}bg-secondary{% endif %}">
-                                {% if item.is_active %}生效中{% else %}已撤销{% endif %}
+                                {% if item.is_active %}生效中{% else %}已失效/解封{% endif %}
                             </span>
                         </div>
                         <div class="mb-2 text-secondary">
@@ -69,6 +69,10 @@
                         <div class="mb-2">
                             <span class="fw-bold text-danger">拉黑理由：</span>{{ item.reason }}
                         </div>
+                        <div class="mb-2 fw-bold">{{ item.remaining }}</div>
+                        {% if item.automatic and item.restriction_type == 'pair' %}
+                        <div class="alert alert-warning py-2">仅禁止与 {{ item.related_nickname }}（{{ item.related_wechat_id }}）同桌，双方各自仍可组局。</div>
+                        {% endif %}
                         <div class="small text-muted">
                             创建人：{{ item.created_by_name }}　
                             创建时间：{{ item.created_at.strftime("%Y-%m-%d %H:%M") if item.created_at else "" }}
@@ -81,6 +85,11 @@
                     {% if current_user.role == "admin" %}
                     <div class="d-flex align-items-start gap-2">
                         {% if item.is_active %}
+                        {% if item.automatic %}
+                        <form method="post" action="/brand-blacklist/restrictions/{{ item.restriction_id }}/release" onsubmit="return confirm('确认解除该项限制？历史仍保留，其他有效限制继续生效。');">
+                            <button class="btn btn-outline-danger btn-sm" type="submit">提前解封本项限制</button>
+                        </form>
+                        {% else %}
                         <button class="btn btn-outline-primary btn-sm"
                                 data-bs-toggle="modal"
                                 data-bs-target="#editBrandBlacklistModal{{ item.id }}">
@@ -92,6 +101,7 @@
                             撤销
                         </a>
                         {% endif %}
+                        {% endif %}
                     </div>
                     {% endif %}
                 </div>
@@ -99,7 +109,7 @@
         </div>
     </div>
 
-    {% if current_user.role == "admin" %}
+    {% if current_user.role == "admin" and not item.automatic %}
     <div class="modal fade" id="editBrandBlacklistModal{{ item.id }}" tabindex="-1">
         <div class="modal-dialog">
             <form class="modal-content" method="post" action="/brand-blacklist/update/{{ item.id }}">

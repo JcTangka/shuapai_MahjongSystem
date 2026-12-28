@@ -442,8 +442,7 @@
 
 
 <div id="formedGamesContentArea">
-{# 余额功能尚未开发完整，紧急上线期间仅隐藏前端入口；保留后端和数据，便于后续恢复。 #}
-<div class="card border-0 shadow-sm mb-4 d-none" id="storeBalancePanel"
+<div class="card border-0 shadow-sm mb-4" id="storeBalancePanel"
      data-version="{{ current_store_balance.balance_version or 0 }}">
     <div class="card-body">
         <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
@@ -454,10 +453,18 @@
                 </div>
                 <div class="small text-muted mt-1">实时余额不受日期、来源和收款状态筛选影响；多人操作时约每 5 秒自动同步。</div>
             </div>
-            <div class="small text-muted" id="storeBalanceUpdatedText">
-                {% if current_store_balance.updated_at %}
-                最近更新：{{ current_store_balance.updated_at }}{% if current_store_balance.updated_by %} · {{ current_store_balance.updated_by }}{% endif %}
-                {% endif %}
+            <div class="d-flex flex-wrap align-items-center justify-content-end gap-2">
+                <button type="button" class="btn btn-primary btn-sm" onclick="openStoreBalanceEntry()">
+                    <i class="bi bi-plus-circle me-1"></i>门店收入/支出登记
+                </button>
+                <button type="button" class="btn btn-outline-dark btn-sm" onclick="openStoreBalanceRecords()">
+                    <i class="bi bi-clock-history me-1"></i>门店余额变动记录
+                </button>
+                <div class="small text-muted w-100 text-end" id="storeBalanceUpdatedText">
+                    {% if current_store_balance.updated_at %}
+                    最近更新：{{ current_store_balance.updated_at }}{% if current_store_balance.updated_by %} · {{ current_store_balance.updated_by }}{% endif %}
+                    {% endif %}
+                </div>
             </div>
         </div>
 
@@ -1595,14 +1602,6 @@
                                                placeholder="手动填写外部包间">
                                     </div>
 
-                                    <div class="col-md-6">
-                                        <label class="form-label fw-bold">预定支出门店</label>
-                                        <input type="text"
-                                               class="form-control"
-                                               name="table_note"
-                                               id="overflow_add_table_note"
-                                               placeholder="手动填写支出门店">
-                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -1737,6 +1736,11 @@
                             {% endfor %}
                         </div>
 
+                        <div class="form-text mt-3 participant-balance-note-hint">
+                            备注格式示例：<code>支付宝押金余额xxx</code> / <code>微信押金余额xxx</code> / <code>欠xxx包间费</code>。<br>
+                            xxx填写实际金额，支持最多两位小数。保存押金备注增加对应账户余额，删除对应条款扣回已入账押金；删除欠包间费条款视为已结清，计入本门店微信账户。<br>
+                            仅处理新功能启用后的备注变动，历史未入账金额不自动补记；更换参与人自动清空备注不视为结清。
+                        </div>
                         <div class="overflow-form-note mt-3">
                             参与人规则与常规单保持一致：昵称和微信号必须成对填写；微信号为6到20位，以英文字母、下划线或减号开头，仅可包含英文字母、数字、下划线和减号；同一局内相同微信号不能对应不同昵称。<br>
                             若参与人备注有内容，后端保存后会同步联动到“待办及信息同步区”。
@@ -1917,6 +1921,11 @@
                                 </div>
                             </div>
                             {% endfor %}
+                        </div>
+                        <div class="form-text mt-3 participant-balance-note-hint">
+                            备注格式示例：<code>支付宝押金余额xxx</code> / <code>微信押金余额xxx</code> / <code>欠xxx包间费</code>。<br>
+                            xxx填写实际金额，支持最多两位小数。保存押金备注增加对应账户余额，删除对应条款扣回已入账押金；删除欠包间费条款视为已结清，计入本门店微信账户。<br>
+                            仅处理新功能启用后的备注变动，历史未入账金额不自动补记；更换参与人自动清空备注不视为结清。
                         </div>
                         <div class="overflow-form-note mt-3">
                             编辑保存时会继续按常规单规则校验参与人信息。
@@ -2152,6 +2161,12 @@
                         {% endfor %}
                     </div>
 
+                    <div class="form-text mt-3 participant-balance-note-hint">
+                        备注格式示例：<code>支付宝押金余额xxx</code> / <code>微信押金余额xxx</code> / <code>欠xxx包间费</code>。<br>
+                        xxx填写实际金额，支持最多两位小数。保存押金备注增加对应账户余额，删除对应条款扣回已入账押金；删除欠包间费条款视为已结清，计入本门店微信账户。<br>
+                        仅处理新功能启用后的备注变动，历史未入账金额不自动补记；更换参与人自动清空备注不视为结清。
+                    </div>
+
                     <div class="mt-3">
                         <label class="form-label fw-bold">整桌备注</label>
                         <textarea class="form-control" rows="3" name="table_note" id="edit_table_note" placeholder="填写整桌备注"></textarea>
@@ -2221,6 +2236,105 @@
     </div>
 </div>
 {% endif %}
+
+<div class="modal fade" id="storeBalanceEntryModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header bg-primary text-white">
+                <h5 class="modal-title"><i class="bi bi-cash-stack me-2"></i>门店收入/支出登记</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <form id="storeBalanceEntryForm" onsubmit="return submitStoreBalanceEntry(event)">
+                <div class="modal-body">
+                    <input type="hidden" name="store_name" value="{{ current_store }}">
+                    <div class="alert alert-light border py-2">
+                        当前门店：<strong>{{ current_store }}</strong>
+                    </div>
+                    <div class="row g-3">
+                        <div class="col-md-6">
+                            <label class="form-label fw-bold">收支类型</label>
+                            <select class="form-select" name="direction" id="storeBalanceEntryDirection"
+                                    onchange="updateStoreBalanceEntryItems()" required>
+                                <option value="income">收入</option>
+                                <option value="expense">支出</option>
+                            </select>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label fw-bold">账户</label>
+                            <select class="form-select" name="account" required>
+                                <option value="wechat">微信</option>
+                                <option value="alipay">支付宝</option>
+                            </select>
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label fw-bold">具体事项</label>
+                            <select class="form-select" name="item_type" id="storeBalanceEntryItem" required></select>
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label fw-bold">金额</label>
+                            <div class="input-group">
+                                <span class="input-group-text">¥</span>
+                                <input type="number" class="form-control form-control-lg" name="amount"
+                                       min="0.01" step="0.01" required>
+                            </div>
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label fw-bold">备注 <span class="text-muted fw-normal">（可选）</span></label>
+                            <textarea class="form-control" name="remark" rows="2" maxlength="500"
+                                      placeholder="补充说明本次收支原因"></textarea>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+                    <button type="submit" class="btn btn-primary" id="storeBalanceEntrySubmit">
+                        <i class="bi bi-check2-circle me-1"></i>确认登记
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="storeBalanceRecordsModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header bg-dark text-white">
+                <div>
+                    <h5 class="modal-title"><i class="bi bi-clock-history me-2"></i>门店余额变动记录</h5>
+                    <div class="small text-white-50 mt-1">{{ current_store }} · 仅记录本功能上线后的余额变动</div>
+                </div>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body p-0">
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="table-light sticky-top">
+                            <tr>
+                                <th>序号</th>
+                                <th>开始时间 / 包间</th>
+                                <th style="min-width: 250px;">操作内容</th>
+                                <th style="min-width: 190px;">余额变动</th>
+                                <th>收款状态</th>
+                                <th>操作人 / 时间</th>
+                                <th style="min-width: 150px;">备注</th>
+                                <th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="storeBalanceRecordsBody">
+                            <tr><td colspan="8" class="text-center text-muted py-5">点击查看后加载流水</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer justify-content-between">
+                <div class="small text-muted">自动业务流水需通过原订单修改或删除来冲回；手工登记仅管理员可撤销。</div>
+                <button type="button" class="btn btn-outline-primary d-none" id="storeBalanceRecordsMore"
+                        onclick="loadStoreBalanceRecords(false)">加载更多</button>
+            </div>
+        </div>
+    </div>
+</div>
 
 <div class="modal fade" id="paymentModal" tabindex="-1">
     <div class="modal-dialog">
@@ -2381,6 +2495,181 @@
         } catch (err) {
             alert(err.message || '余额调整失败');
             return false;
+        }
+    }
+
+    const STORE_BALANCE_ENTRY_ITEMS = {
+        income: ['加时费', '补差价', '客赠'],
+        expense: ['打款大总管'],
+    };
+    let storeBalanceRecordsOffset = 0;
+
+    function escapeBalanceHtml(value) {
+        return String(value ?? '')
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+            .replaceAll("'", '&#039;');
+    }
+
+    function updateStoreBalanceEntryItems() {
+        const direction = document.getElementById('storeBalanceEntryDirection')?.value || 'income';
+        const select = document.getElementById('storeBalanceEntryItem');
+        if (!select) return;
+        select.innerHTML = (STORE_BALANCE_ENTRY_ITEMS[direction] || [])
+            .map(item => `<option value="${escapeBalanceHtml(item)}">${escapeBalanceHtml(item)}</option>`)
+            .join('');
+    }
+
+    function openStoreBalanceEntry() {
+        const form = document.getElementById('storeBalanceEntryForm');
+        if (!form) return;
+        form.reset();
+        updateStoreBalanceEntryItems();
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('storeBalanceEntryModal')).show();
+    }
+
+    async function submitStoreBalanceEntry(event) {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const submitButton = document.getElementById('storeBalanceEntrySubmit');
+        if (submitButton) submitButton.disabled = true;
+        try {
+            const resp = await fetch('/formed-games/store-balance/entry', {
+                method: 'POST',
+                headers: {'X-Requested-With': 'XMLHttpRequest'},
+                body: new FormData(form),
+            });
+            const data = await resp.json();
+            if (data.store_balance) updateStoreBalanceDisplay(data.store_balance);
+            if (!resp.ok || !data.ok) {
+                alert(data.message || '门店收支登记失败');
+                return false;
+            }
+            bootstrap.Modal.getInstance(document.getElementById('storeBalanceEntryModal'))?.hide();
+            form.reset();
+            updateStoreBalanceEntryItems();
+            return false;
+        } catch (err) {
+            alert(err.message || '门店收支登记失败');
+            return false;
+        } finally {
+            if (submitButton) submitButton.disabled = false;
+        }
+    }
+
+    function formatBalanceDelta(value) {
+        const amount = Number(value || 0);
+        if (!amount) return '';
+        const sign = amount > 0 ? '+' : '-';
+        const tone = amount > 0 ? 'text-success' : 'text-danger';
+        return `<span class="fw-bold ${tone}">${sign}¥${Math.abs(amount).toFixed(2)}</span>`;
+    }
+
+    function renderStoreBalanceRecord(record) {
+        const serial = record.game_serial_number ? `#${record.game_serial_number}` : '—';
+        const startRoom = record.order_start_time || record.room_name
+            ? `<div>${escapeBalanceHtml(record.order_start_time || '时间未填')}</div>
+               <div class="small text-muted">${escapeBalanceHtml(record.room_name || '包间未填')}</div>`
+            : '<span class="text-muted">—</span>';
+        const balanceParts = [];
+        if (Number(record.wechat_delta || 0)) {
+            balanceParts.push(`微信 ${formatBalanceDelta(record.wechat_delta)}
+                <div class="small text-muted">¥${Number(record.wechat_balance_before || 0).toFixed(2)} → ¥${Number(record.wechat_balance_after || 0).toFixed(2)}</div>`);
+        }
+        if (Number(record.alipay_delta || 0)) {
+            balanceParts.push(`支付宝 ${formatBalanceDelta(record.alipay_delta)}
+                <div class="small text-muted">¥${Number(record.alipay_balance_before || 0).toFixed(2)} → ¥${Number(record.alipay_balance_after || 0).toFixed(2)}</div>`);
+        }
+        const status = record.payment_status
+            ? `<span class="badge ${record.payment_status.startsWith('已收齐') ? 'bg-success' : 'bg-warning text-dark'}">${escapeBalanceHtml(record.payment_status)}</span>`
+            : '<span class="text-muted">—</span>';
+        const reversedBadge = record.is_reversed
+            ? `<div class="mt-1"><span class="badge bg-secondary">已撤销</span>
+               <div class="small text-muted mt-1">${escapeBalanceHtml(record.reversed_by)} · ${escapeBalanceHtml(record.reversed_at)}</div></div>`
+            : '';
+        const reversalBadge = record.source_type === 'manual_entry_reversal'
+            ? '<div class="mt-1"><span class="badge bg-info text-dark">冲回流水</span></div>'
+            : '';
+        const action = record.can_reverse
+            ? `<button type="button" class="btn btn-sm btn-outline-danger" onclick="reverseStoreBalanceRecord(${Number(record.id)})">
+                   <i class="bi bi-arrow-counterclockwise me-1"></i>撤销
+               </button>`
+            : '<span class="text-muted">—</span>';
+        return `
+            <tr id="store-balance-record-${Number(record.id)}" class="${record.is_reversed ? 'table-secondary' : ''}">
+                <td class="fw-bold">${escapeBalanceHtml(serial)}</td>
+                <td>${startRoom}</td>
+                <td>
+                    <div class="fw-semibold">${escapeBalanceHtml(record.operation_content)}</div>
+                    ${record.item_type ? `<div class="small text-muted mt-1">事项：${escapeBalanceHtml(record.item_type)}</div>` : ''}
+                    ${reversalBadge}
+                </td>
+                <td>${balanceParts.join('<hr class="my-1">') || '<span class="text-muted">—</span>'}</td>
+                <td>${status}</td>
+                <td>
+                    <div>${escapeBalanceHtml(record.operator_name)}</div>
+                    <div class="small text-muted">${escapeBalanceHtml(record.operated_at)}</div>
+                </td>
+                <td>${record.remark ? escapeBalanceHtml(record.remark) : '<span class="text-muted">—</span>'}${reversedBadge}</td>
+                <td>${action}</td>
+            </tr>`;
+    }
+
+    async function loadStoreBalanceRecords(reset = false) {
+        const tbody = document.getElementById('storeBalanceRecordsBody');
+        const moreButton = document.getElementById('storeBalanceRecordsMore');
+        if (!tbody || !CURRENT_STORE_NAME) return;
+        if (reset) {
+            storeBalanceRecordsOffset = 0;
+            tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-5"><span class="spinner-border spinner-border-sm me-2"></span>正在加载流水...</td></tr>';
+        }
+        if (moreButton) moreButton.disabled = true;
+        try {
+            const resp = await fetch(
+                `/api/store-balance/records?store=${encodeURIComponent(CURRENT_STORE_NAME)}&offset=${storeBalanceRecordsOffset}&limit=50`,
+                {headers: {'X-Requested-With': 'XMLHttpRequest'}, cache: 'no-store'}
+            );
+            const data = await resp.json();
+            if (!resp.ok || !data.ok) throw new Error(data.message || '余额流水加载失败');
+            const rowsHtml = (data.records || []).map(renderStoreBalanceRecord).join('');
+            if (reset) tbody.innerHTML = rowsHtml;
+            else tbody.insertAdjacentHTML('beforeend', rowsHtml);
+            if (!tbody.children.length) {
+                tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-5">本功能上线后暂无余额变动记录</td></tr>';
+            }
+            storeBalanceRecordsOffset = Number(data.next_offset || 0);
+            if (moreButton) moreButton.classList.toggle('d-none', !data.has_more);
+        } catch (err) {
+            if (reset) tbody.innerHTML = `<tr><td colspan="8" class="text-center text-danger py-5">${escapeBalanceHtml(err.message || '余额流水加载失败')}</td></tr>`;
+        } finally {
+            if (moreButton) moreButton.disabled = false;
+        }
+    }
+
+    function openStoreBalanceRecords() {
+        const modalEl = document.getElementById('storeBalanceRecordsModal');
+        bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        loadStoreBalanceRecords(true);
+    }
+
+    async function reverseStoreBalanceRecord(recordId) {
+        if (!confirm(`确定撤销余额登记 #${recordId} 吗？系统会自动冲回余额，原流水仍会保留。`)) return;
+        try {
+            const resp = await fetch(`/formed-games/store-balance/records/${recordId}/reverse`, {
+                method: 'POST',
+                headers: {'X-Requested-With': 'XMLHttpRequest'},
+            });
+            const data = await resp.json();
+            if (data.store_balance) updateStoreBalanceDisplay(data.store_balance);
+            if (!resp.ok || !data.ok) {
+                alert(data.message || '撤销失败');
+                return;
+            }
+            await loadStoreBalanceRecords(true);
+        } catch (err) {
+            alert(err.message || '撤销失败');
         }
     }
 
@@ -2967,7 +3256,6 @@
         const roomInput = document.getElementById(`overflow_${mode}_room_name`);
         const reservationInput = document.getElementById(`overflow_${mode}_start_time_full`);
         const orderStartInput = document.getElementById(`overflow_${mode}_order_start_time_full`);
-        const tableNoteInput = document.getElementById(`overflow_${mode}_table_note`);
         const feeInput = document.getElementById(`overflow_${mode}_room_fee`);
         const tagsInput = document.getElementById(`overflow_${mode}_tags`);
         const stakesSelect = document.getElementById(`overflow_${mode}_stakes_select`);
@@ -2986,10 +3274,6 @@
             }
             if (!(reservationInput?.value || '').trim()) {
                 alert('预约时间不能为空');
-                return false;
-            }
-            if (!(tableNoteInput?.value || '').trim()) {
-                alert('预定支出门店不能为空');
                 return false;
             }
             const selectedStake = (stakesSelect?.value || '').trim();
@@ -3067,6 +3351,11 @@
 
     async function validateOverflowPlayersViaServer(mode) {
         const formData = new FormData();
+        if (mode === 'edit') {
+            const editForm = document.getElementById('overflowEditForm');
+            const match = (editForm?.getAttribute('action') || '').match(/\/formed-games\/overflow\/update\/(\d+)$/);
+            if (match) formData.append('game_id', match[1]);
+        }
         for (let i = 1; i <= 4; i++) {
             formData.append(`player_${i}`, document.getElementById(`overflow_${mode}_player_${i}`)?.value || '');
             formData.append(`player_${i}_wechat`, document.getElementById(`overflow_${mode}_player_${i}_wechat`)?.value || '');

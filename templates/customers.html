@@ -57,7 +57,7 @@
                 {% elif tab == 'contact_customers' %}
                     按接待店长统计周期内接触过的顾客，并维护标签、群聊和备注跟进状态。
                 {% elif tab == 'customer_complaints' %}
-                    记录当前门店客户异常行为和投诉事项，并同步进顾客详情档案。
+                    全品牌累计投诉与限制，保留发生门店，并同步进顾客详情档案。
                 {% elif tab == 'old_to_new' %}
                     统计周期内当前门店的新客中，尚未登记到公域流量池的顾客数量。
                 {% elif tab == 'my_new_customer_pull' %}
@@ -409,7 +409,7 @@
 {% elif tab == 'customer_complaints' %}
 <div class="d-flex justify-content-between align-items-center mb-4">
     <div class="d-flex align-items-center">
-        <label class="me-2 fw-bold text-secondary">当前门店：</label>
+        <label class="me-2 fw-bold text-secondary">登记门店：</label>
         <div class="dropdown">
             <button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown">
                 {{ current_store }}
@@ -432,7 +432,7 @@
     <div class="col-md-12">
         <div class="card border-0 shadow-sm h-100">
             <div class="card-body">
-                <div class="text-secondary small mb-1">当前门店投诉记录数</div>
+                <div class="text-secondary small mb-1">全品牌投诉记录数</div>
                 <div class="h3 fw-bold mb-0">{{ complaint_record_count or 0 }}</div>
             </div>
         </div>
@@ -465,7 +465,7 @@
                         <div class="small">{{ item.complained_wechat_id }}</div>
                     </td>
                     <td class="{% if complainant_is_exempt %}deposit-exempt-mark{% endif %}">
-                        <div class="fw-bold">{{ item.complainant_nickname }}{% if complainant_is_exempt %} · 免押{% endif %}</div>
+                        <div class="fw-bold">{{ item.complainant_nickname }}{% if item.complainant_user_id %} <span class="badge bg-info text-dark">店长</span>{% endif %}{% if complainant_is_exempt %} · 免押{% endif %}</div>
                         <div class="small">{{ item.complainant_wechat_id }}</div>
                     </td>
                     <td class="text-start">
@@ -474,15 +474,25 @@
                              title="{{ item.complaint_content }}">
                             {{ item.complaint_content }}
                         </div>
+                        {% if item.related_nickname %}<div class="small text-muted">关联：{{ item.related_nickname }} / {{ item.related_wechat_id }}</div>{% endif %}
+                        <button type="button" class="btn btn-link btn-sm p-0" data-kind="{{ item.complaint_kind }}" onclick="showComplaintRule(this.dataset.kind)">情况说明</button>
+                        {% if item.automatic %}<span class="badge bg-light text-secondary">系统自动</span>{% endif %}
                     </td>
-                    <td>{{ item.complaint_date }}</td>
+                    <td>{{ item.complaint_date }}<div class="small text-muted">{{ item.store_name }}</div></td>
                     <td>{{ item.created_by or '-' }}</td>
                     <td class="small text-muted">{{ item.created_at or '-' }}</td>
                     <td>
                         <div class="d-inline-flex gap-2">
+                            {% if item.can_edit and not item.automatic %}
                             <button type="button"
                                     class="btn btn-sm btn-outline-primary"
                                     data-record-id="{{ item.id }}"
+                                    data-store-name="{{ item.store_name }}"
+                                    data-complaint-kind="{{ item.complaint_kind }}"
+                                    data-complainant-user-id="{{ item.complainant_user_id or '' }}"
+                                    data-related-customer-id="{{ item.related_customer_id or '' }}"
+                                    data-related-nickname="{{ item.related_nickname }}"
+                                    data-related-wechat="{{ item.related_wechat_id }}"
                                     data-complained-customer-id="{{ item.complained_customer_id or '' }}"
                                     data-complained-nickname="{{ item.complained_nickname }}"
                                     data-complained-wechat="{{ item.complained_wechat_id }}"
@@ -493,6 +503,8 @@
                                     onclick="openEditCustomerComplaintModal(this)">
                                 编辑
                             </button>
+                            {% endif %}
+                            {% if item.can_edit %}
                             <form action="/customer-complaints/{{ item.id }}/delete"
                                   method="post"
                                   class="d-inline"
@@ -500,6 +512,7 @@
                                 <input type="hidden" name="store" value="{{ current_store }}">
                                 <button type="submit" class="btn btn-sm btn-outline-danger">删除</button>
                             </form>
+                            {% else %}<span class="small text-muted">仅管理员可修改</span>{% endif %}
                         </div>
                     </td>
                 </tr>
@@ -507,7 +520,7 @@
                 <tr>
                     <td colspan="8" class="text-muted py-5">
                         <i class="bi bi-exclamation-octagon fs-1 d-block mb-3"></i>
-                        当前门店暂无客户异常行为及投诉记录。
+                        全品牌暂无客户异常行为及投诉记录。
                     </td>
                 </tr>
                 {% endfor %}
@@ -1152,152 +1165,157 @@
 {% endif %}
 
 <div class="modal fade" id="addCustomerComplaintModal" tabindex="-1">
-    <div class="modal-dialog modal-lg modal-dialog-centered">
-        <div class="modal-content">
-            <div class="modal-header bg-primary text-white">
-                <h5 class="modal-title"><i class="bi bi-exclamation-octagon me-2"></i>新增投诉记录</h5>
-                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
-            </div>
-            <form action="/customer-complaints/add" method="post" autocomplete="off">
-                <input type="hidden" name="store" value="{{ current_store }}">
-                <input type="hidden" name="complained_customer_id" id="complaint_complained_customer_id" value="">
-                <div class="modal-body">
-                    <div class="row g-3">
-                        <div class="col-md-6">
-                            <label class="form-label fw-bold">被投诉人微信昵称</label>
+    <div class="modal-dialog modal-lg modal-dialog-centered"><div class="modal-content">
+        <div class="modal-header bg-primary text-white">
+            <h5 class="modal-title">新增投诉记录</h5>
+            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+        </div>
+        <form action="/customer-complaints/add" method="post" autocomplete="off" id="addCustomerComplaintForm">
+            <input type="hidden" name="store" value="{{ current_store }}">
+            <div class="modal-body"><div class="row g-3">
+                <div class="col-md-6">
+                            <label class="form-label fw-bold">被投诉人微信昵称 <span class="badge bg-info text-dark" id="complaint_complained_role"></span></label>
+                            <input type="hidden" name="complained_customer_id" id="complaint_complained_customer_id">
                             <div class="customer-autocomplete-wrapper">
-                                <input type="text"
-                                       class="form-control"
-                                       name="complained_nickname"
-                                       id="complaint_complained_nickname"
-                                       data-complaint-search-input="1"
-                                       placeholder="输入昵称或微信号检索当前组局散客"
-                                       required>
-                                <div class="customer-suggest-list" id="complaintCustomerSuggestList"></div>
+                                <input class="form-control" name="complained_nickname" id="complaint_complained_nickname" placeholder="检索全品牌顾客" autocomplete="off" required>
+                                <div class="customer-suggest-list" id="complaint_complained_suggest"></div>
                             </div>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label fw-bold">被投诉人微信号</label>
-                            <input type="text"
-                                   class="form-control"
-                                   name="complained_wechat_id"
-                                   id="complaint_complained_wechat"
-                                   data-complaint-search-input="1"
-                                   placeholder="选择顾客后自动回填，也可手动填写"
-                                   required>
-                        </div>
-                        <div class="col-md-6">
-                            <label class="form-label fw-bold">投诉人微信昵称</label>
+                            <input class="form-control" name="complained_wechat_id" id="complaint_complained_wechat" placeholder="被投诉顾客的微信号" required>
+                        </div><div class="col-md-6">
+                            <label class="form-label fw-bold">投诉人微信昵称 <span class="badge bg-info text-dark" id="complaint_complainant_role"></span></label>
+                            <input type="hidden" name="complainant_user_id" id="complaint_complainant_user_id">
                             <div class="customer-autocomplete-wrapper">
-                                <input type="text"
-                                       class="form-control"
-                                       name="complainant_nickname"
-                                       id="complaint_complainant_nickname"
-                                       placeholder="输入昵称或微信号检索当前组局散客"
-                                       required>
-                                <div class="customer-suggest-list" id="complainantCustomerSuggestList"></div>
+                                <input class="form-control" name="complainant_nickname" id="complaint_complainant_nickname" placeholder="检索全品牌顾客或店长" autocomplete="off" required>
+                                <div class="customer-suggest-list" id="complaint_complainant_suggest"></div>
                             </div>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label fw-bold">投诉人微信号</label>
-                            <input type="text"
-                                   class="form-control"
-                                   name="complainant_wechat_id"
-                                   id="complaint_complainant_wechat"
-                                   placeholder="选择顾客后自动回填，也可手动填写"
-                                   required>
+                            <input class="form-control" name="complainant_wechat_id" id="complaint_complainant_wechat" placeholder="选择店长时无需微信号" required>
                         </div>
-                        <div class="col-md-4">
-                            <label class="form-label fw-bold">日期</label>
-                            <input type="date" class="form-control" name="complaint_date" value="{{ today_date or '' }}" required>
-                        </div>
-                        <div class="col-12">
-                            <label class="form-label fw-bold">投诉内容</label>
-                            <textarea class="form-control" name="complaint_content" rows="5" required></textarea>
-                        </div>
+                <div class="col-md-6">
+                    <label class="form-label fw-bold">投诉日期</label>
+                    <input type="date" class="form-control" name="complaint_date" id="complaint_date" value="{{ today_date or '' }}" required>
+                </div>
+                <div class="col-12">
+                    <div class="d-flex align-items-center justify-content-between mb-2">
+                        <label class="form-label fw-bold mb-0">投诉内容</label>
+                        <button type="button" class="btn btn-sm btn-outline-info" onclick="showComplaintRule(document.getElementById('complaint_kind').value)">情况说明</button>
                     </div>
+                    <select class="form-select" name="complaint_kind" id="complaint_kind" onchange="updateComplaintFields('complaint')" required>
+                        <option value="">请选择投诉内容</option>
+                        {% for rule in complaint_rules or [] %}
+                        <option value="{{ rule.key }}">{{ loop.index }}. {{ rule.label }}{% if rule.automatic %}（系统自动判定）{% endif %}</option>
+                        {% endfor %}
+                    </select>
+                    <div class="form-text">全品牌合并累计；仅管理员可提前解封。情况说明用于查看限制规则。</div>
                 </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
-                    <button type="submit" class="btn btn-primary px-4">确定新增</button>
+                <div class="col-12 d-none" id="complaint_related_wrap">
+                    <label class="form-label fw-bold">关联顾客</label>
+                    <input type="hidden" name="related_customer_id" id="complaint_related_customer_id">
+                    <div class="customer-autocomplete-wrapper">
+                        <input class="form-control" id="complaint_related_nickname" placeholder="从全品牌顾客资料中选择另一位顾客" autocomplete="off">
+                        <div class="customer-suggest-list" id="complaint_related_suggest"></div>
+                    </div>
+                    <input class="form-control mt-2" id="complaint_related_wechat" placeholder="关联顾客微信号" readonly>
                 </div>
-            </form>
-        </div>
-    </div>
+                <div class="col-12 d-none" id="complaint_custom_wrap">
+                    <label class="form-label fw-bold">自定义投诉内容</label>
+                    <textarea class="form-control" name="complaint_content" id="complaint_content" rows="3"></textarea>
+                </div>
+                <div class="col-12 d-none text-warning" id="complaint_automatic_notice">该类型由欠款计时自动生成，不能手工登记。</div>
+                <div class="col-12 small text-muted">修改或删除投诉不会自动解除已经产生的限制，需管理员在品牌黑名单中单独解封。</div>
+            </div></div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="submit" class="btn btn-primary" id="complaint_submit">确定新增</button>
+            </div>
+        </form>
+    </div></div>
 </div>
-
 <div class="modal fade" id="editCustomerComplaintModal" tabindex="-1">
-    <div class="modal-dialog modal-lg modal-dialog-centered">
-        <div class="modal-content">
-            <div class="modal-header bg-primary text-white">
-                <h5 class="modal-title"><i class="bi bi-pencil-square me-2"></i>编辑投诉记录</h5>
-                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
-            </div>
-            <form action="" method="post" autocomplete="off" id="editCustomerComplaintForm">
-                <input type="hidden" name="store" value="{{ current_store }}">
-                <input type="hidden" name="complained_customer_id" id="edit_complaint_complained_customer_id" value="">
-                <div class="modal-body">
-                    <div class="row g-3">
-                        <div class="col-md-6">
-                            <label class="form-label fw-bold">被投诉人微信昵称</label>
+    <div class="modal-dialog modal-lg modal-dialog-centered"><div class="modal-content">
+        <div class="modal-header bg-primary text-white">
+            <h5 class="modal-title">编辑投诉记录</h5>
+            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+        </div>
+        <form action=" " method="post" autocomplete="off" id="editCustomerComplaintForm">
+            <input type="hidden" name="store" value="{{ current_store }}">
+            <div class="modal-body"><div class="row g-3">
+                <div class="col-md-6">
+                            <label class="form-label fw-bold">被投诉人微信昵称 <span class="badge bg-info text-dark" id="edit_complaint_complained_role"></span></label>
+                            <input type="hidden" name="complained_customer_id" id="edit_complaint_complained_customer_id">
                             <div class="customer-autocomplete-wrapper">
-                                <input type="text"
-                                       class="form-control"
-                                       name="complained_nickname"
-                                       id="edit_complaint_complained_nickname"
-                                       placeholder="输入昵称或微信号检索当前组局散客"
-                                       required>
-                                <div class="customer-suggest-list" id="editComplaintCustomerSuggestList"></div>
+                                <input class="form-control" name="complained_nickname" id="edit_complaint_complained_nickname" placeholder="检索全品牌顾客" autocomplete="off" required>
+                                <div class="customer-suggest-list" id="edit_complaint_complained_suggest"></div>
                             </div>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label fw-bold">被投诉人微信号</label>
-                            <input type="text"
-                                   class="form-control"
-                                   name="complained_wechat_id"
-                                   id="edit_complaint_complained_wechat"
-                                   placeholder="选择顾客后自动回填，也可手动填写"
-                                   required>
-                        </div>
-                        <div class="col-md-6">
-                            <label class="form-label fw-bold">投诉人微信昵称</label>
+                            <input class="form-control" name="complained_wechat_id" id="edit_complaint_complained_wechat" placeholder="被投诉顾客的微信号" required>
+                        </div><div class="col-md-6">
+                            <label class="form-label fw-bold">投诉人微信昵称 <span class="badge bg-info text-dark" id="edit_complaint_complainant_role"></span></label>
+                            <input type="hidden" name="complainant_user_id" id="edit_complaint_complainant_user_id">
                             <div class="customer-autocomplete-wrapper">
-                                <input type="text"
-                                       class="form-control"
-                                       name="complainant_nickname"
-                                       id="edit_complaint_complainant_nickname"
-                                       placeholder="输入昵称或微信号检索当前组局散客"
-                                       required>
-                                <div class="customer-suggest-list" id="editComplainantCustomerSuggestList"></div>
+                                <input class="form-control" name="complainant_nickname" id="edit_complaint_complainant_nickname" placeholder="检索全品牌顾客或店长" autocomplete="off" required>
+                                <div class="customer-suggest-list" id="edit_complaint_complainant_suggest"></div>
                             </div>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label fw-bold">投诉人微信号</label>
-                            <input type="text"
-                                   class="form-control"
-                                   name="complainant_wechat_id"
-                                   id="edit_complaint_complainant_wechat"
-                                   placeholder="选择顾客后自动回填，也可手动填写"
-                                   required>
+                            <input class="form-control" name="complainant_wechat_id" id="edit_complaint_complainant_wechat" placeholder="选择店长时无需微信号" required>
                         </div>
-                        <div class="col-md-4">
-                            <label class="form-label fw-bold">日期</label>
-                            <input type="date" class="form-control" name="complaint_date" id="edit_complaint_date" required>
-                        </div>
-                        <div class="col-12">
-                            <label class="form-label fw-bold">投诉内容</label>
-                            <textarea class="form-control" name="complaint_content" id="edit_complaint_content" rows="5" required></textarea>
-                        </div>
+                <div class="col-md-6">
+                    <label class="form-label fw-bold">投诉日期</label>
+                    <input type="date" class="form-control" name="complaint_date" id="edit_complaint_date" value="{{ today_date or '' }}" required>
+                </div>
+                <div class="col-12">
+                    <div class="d-flex align-items-center justify-content-between mb-2">
+                        <label class="form-label fw-bold mb-0">投诉内容</label>
+                        <button type="button" class="btn btn-sm btn-outline-info" onclick="showComplaintRule(document.getElementById('edit_complaint_kind').value)">情况说明</button>
                     </div>
+                    <select class="form-select" name="complaint_kind" id="edit_complaint_kind" onchange="updateComplaintFields('edit_complaint')" required>
+                        <option value="">请选择投诉内容</option>
+                        {% for rule in complaint_rules or [] %}
+                        <option value="{{ rule.key }}">{{ loop.index }}. {{ rule.label }}{% if rule.automatic %}（系统自动判定）{% endif %}</option>
+                        {% endfor %}
+                    </select>
+                    <div class="form-text">全品牌合并累计；仅管理员可提前解封。情况说明用于查看限制规则。</div>
                 </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
-                    <button type="submit" class="btn btn-primary px-4">保存修改</button>
+                <div class="col-12 d-none" id="edit_complaint_related_wrap">
+                    <label class="form-label fw-bold">关联顾客</label>
+                    <input type="hidden" name="related_customer_id" id="edit_complaint_related_customer_id">
+                    <div class="customer-autocomplete-wrapper">
+                        <input class="form-control" id="edit_complaint_related_nickname" placeholder="从全品牌顾客资料中选择另一位顾客" autocomplete="off">
+                        <div class="customer-suggest-list" id="edit_complaint_related_suggest"></div>
+                    </div>
+                    <input class="form-control mt-2" id="edit_complaint_related_wechat" placeholder="关联顾客微信号" readonly>
                 </div>
-            </form>
-        </div>
-    </div>
+                <div class="col-12 d-none" id="edit_complaint_custom_wrap">
+                    <label class="form-label fw-bold">自定义投诉内容</label>
+                    <textarea class="form-control" name="complaint_content" id="edit_complaint_content" rows="3"></textarea>
+                </div>
+                <div class="col-12 d-none text-warning" id="edit_complaint_automatic_notice">该类型由欠款计时自动生成，不能手工登记。</div>
+                <div class="col-12 small text-muted">修改或删除投诉不会自动解除已经产生的限制，需管理员在品牌黑名单中单独解封。</div>
+            </div></div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="submit" class="btn btn-primary" id="edit_complaint_submit">保存修改</button>
+            </div>
+        </form>
+    </div></div>
 </div>
+<dialog id="complaintRuleDialog" class="border-0 rounded-3 shadow p-4" style="max-width: min(640px, 92vw); max-height: 85vh; overflow:auto;">
+    <div class="d-flex justify-content-between align-items-start gap-3 mb-3">
+        <h5 id="complaintRuleTitle" class="mb-0">情况说明</h5>
+        <button type="button" class="btn-close" aria-label="关闭" onclick="document.getElementById('complaintRuleDialog').close()"></button>
+    </div>
+    <div id="complaintRuleBody" style="white-space:pre-line; line-height:1.8"></div>
+    <div class="text-end mt-3"><button type="button" class="btn btn-primary" onclick="document.getElementById('complaintRuleDialog').close()">知道了</button></div>
+</dialog>
 
 <div class="modal fade" id="addPublicTrafficLeadModal" tabindex="-1">
     <div class="modal-dialog">
@@ -1683,122 +1701,99 @@
         }
     });
 
+    const COMPLAINT_RULES = {{ (complaint_rules or [])|tojson }};
+    function showComplaintRule(kind) {
+        const rule = COMPLAINT_RULES.find(item => item.key === kind);
+        document.getElementById('complaintRuleTitle').textContent = rule ? rule.label + ' · 情况说明' : '投诉类型与限制说明';
+        document.getElementById('complaintRuleBody').textContent = rule ? rule.description : COMPLAINT_RULES.map(item => item.label + '\n' + item.description).join('\n\n');
+        document.getElementById('complaintRuleDialog').showModal();
+    }
+    function updateComplaintFields(prefix) {
+        const key = document.getElementById(prefix + '_kind').value;
+        const rule = COMPLAINT_RULES.find(item => item.key === key);
+        document.getElementById(prefix + '_related_wrap').classList.toggle('d-none', key !== 'couple');
+        document.getElementById(prefix + '_related_nickname').required = key === 'couple';
+        document.getElementById(prefix + '_custom_wrap').classList.toggle('d-none', key !== 'custom');
+        document.getElementById(prefix + '_content').required = key === 'custom';
+        document.getElementById(prefix + '_automatic_notice').classList.toggle('d-none', !rule?.automatic);
+        document.getElementById(prefix + '_submit').disabled = !!rule?.automatic;
+    }
     function setupComplaintCustomerAutocomplete() {
-        setupComplaintPersonAutocomplete({
-            nicknameInputId: 'complaint_complained_nickname',
-            wechatInputId: 'complaint_complained_wechat',
-            suggestBoxId: 'complaintCustomerSuggestList',
-            hiddenCustomerIdId: 'complaint_complained_customer_id',
-        });
-        setupComplaintPersonAutocomplete({
-            nicknameInputId: 'complaint_complainant_nickname',
-            wechatInputId: 'complaint_complainant_wechat',
-            suggestBoxId: 'complainantCustomerSuggestList',
-            hiddenCustomerIdId: null,
-        });
-        setupComplaintPersonAutocomplete({
-            nicknameInputId: 'edit_complaint_complained_nickname',
-            wechatInputId: 'edit_complaint_complained_wechat',
-            suggestBoxId: 'editComplaintCustomerSuggestList',
-            hiddenCustomerIdId: 'edit_complaint_complained_customer_id',
-        });
-        setupComplaintPersonAutocomplete({
-            nicknameInputId: 'edit_complaint_complainant_nickname',
-            wechatInputId: 'edit_complaint_complainant_wechat',
-            suggestBoxId: 'editComplainantCustomerSuggestList',
-            hiddenCustomerIdId: null,
-        });
-    }
-
-    function setupComplaintPersonAutocomplete(config) {
-        const nicknameInput = document.getElementById(config.nicknameInputId);
-        const wechatInput = document.getElementById(config.wechatInputId);
-        const suggestBox = document.getElementById(config.suggestBoxId);
-        const hiddenId = config.hiddenCustomerIdId ? document.getElementById(config.hiddenCustomerIdId) : null;
-        let searchTimer = null;
-
-        if (!nicknameInput || !wechatInput || !suggestBox) return;
-
-        async function searchComplaintCustomer() {
-            const keyword = (nicknameInput.value || wechatInput.value || '').trim();
-            if (hiddenId) hiddenId.value = '';
-            if (!keyword) {
-                suggestBox.style.display = 'none';
-                suggestBox.innerHTML = '';
-                return;
-            }
-
-            try {
-                const resp = await fetch(`/api/customer-search?keyword=${encodeURIComponent(keyword)}&store_name=${encodeURIComponent('{{ current_store }}')}&limit=8`);
-                const data = await resp.json();
-                if (!Array.isArray(data) || data.length === 0) {
-                    suggestBox.innerHTML = '<div class="customer-suggest-empty">未找到当前组局散客，可继续手动填写</div>';
-                    suggestBox.style.display = 'block';
-                    return;
+        for (const prefix of ['complaint','edit_complaint']) {
+            for (const role of ['complained','complainant','related']) setupComplaintPersonAutocomplete(prefix,role);
+            updateComplaintFields(prefix);
+            const form = document.getElementById(prefix === 'complaint' ? 'addCustomerComplaintForm' : 'editCustomerComplaintForm');
+            form.addEventListener('submit', event => {
+                if (document.getElementById(prefix + '_kind').value === 'couple' && !document.getElementById(prefix + '_related_customer_id').value) {
+                    event.preventDefault(); alert('请从顾客资料中选择关联人');
                 }
-
-                suggestBox.innerHTML = data.map(item => `
-                    <div class="customer-suggest-item ${item.is_deposit_exempt ? 'deposit-exempt-mark' : ''}"
-                         data-id="${escapeHtml(item.id)}"
-                         data-nickname="${escapeHtml(item.nickname || '')}"
-                         data-wechat="${escapeHtml(item.wechat_id || '')}">
-                        <div class="customer-suggest-name">${escapeHtml(item.nickname || '-')}${item.is_deposit_exempt ? ' · 免押' : ''}</div>
-                        <div class="customer-suggest-meta">微信号：${escapeHtml(item.wechat_id || '-')}</div>
-                    </div>
-                `).join('');
-                suggestBox.style.display = 'block';
-            } catch (error) {
-                console.error(error);
-                suggestBox.innerHTML = '<div class="customer-suggest-empty">检索失败，请稍后重试</div>';
-                suggestBox.style.display = 'block';
-            }
+            });
         }
-
-        function scheduleComplaintCustomerSearch() {
-            clearTimeout(searchTimer);
-            searchTimer = setTimeout(searchComplaintCustomer, 220);
-        }
-
-        [nicknameInput, wechatInput].forEach(input => {
-            input.addEventListener('input', scheduleComplaintCustomerSearch);
-            input.addEventListener('focus', scheduleComplaintCustomerSearch);
-        });
-
-        suggestBox.addEventListener('click', function(event) {
-            const item = event.target.closest('.customer-suggest-item');
-            if (!item) return;
-            if (hiddenId) hiddenId.value = item.dataset.id || '';
-            nicknameInput.value = item.dataset.nickname || '';
-            wechatInput.value = item.dataset.wechat || '';
-            suggestBox.style.display = 'none';
-            suggestBox.innerHTML = '';
-        });
-
-        document.addEventListener('click', function(event) {
-            if (
-                !event.target.closest('#addCustomerComplaintModal .customer-autocomplete-wrapper') &&
-                !event.target.closest('#editCustomerComplaintModal .customer-autocomplete-wrapper')
-            ) {
-                suggestBox.style.display = 'none';
-            }
-        });
     }
-
+    function setupComplaintPersonAutocomplete(prefix,role) {
+        const name = document.getElementById(`${prefix}_${role}_nickname`);
+        const wx = document.getElementById(`${prefix}_${role}_wechat`);
+        const box = document.getElementById(`${prefix}_${role}_suggest`);
+        const identity = document.getElementById(`${prefix}_${role === 'complainant' ? 'complainant_user_id' : role + '_customer_id'}`);
+        const badge = document.getElementById(`${prefix}_${role}_role`);
+        let timer, generation = 0;
+        async function search(input) {
+            const query = input.value.trim();
+            const current = ++generation;
+            if (!query) { box.style.display='none'; return; }
+            try {
+                const response = await fetch(`/api/complaint-person-search?keyword=${encodeURIComponent(query)}&include_managers=${role === 'complainant'}`);
+                if (!response.ok) throw new Error('检索失败');
+                const data = await response.json();
+                if (current !== generation) return;
+                box.replaceChildren();
+                for (const item of data) {
+                    const row = document.createElement('div');
+                    row.className='customer-suggest-item';
+                    const title=document.createElement('div'); title.className='customer-suggest-name';
+                    title.textContent=item.nickname + (item.kind === 'manager' ? ' · 店长' : '');
+                    const meta=document.createElement('div'); meta.className='customer-suggest-meta';
+                    meta.textContent=item.kind === 'manager' ? '店长账号（无需微信号）' : item.wechat_id;
+                    row.append(title,meta);
+                    row.addEventListener('click', () => {
+                        clearTimeout(timer); ++generation;
+                        name.value=item.nickname; wx.value=item.wechat_id || '';
+                        identity.value=role === 'complainant' && item.kind !== 'manager' ? '' : item.id;
+                        if (badge) badge.textContent=item.kind === 'manager' ? '店长' : '';
+                        if (role === 'complainant') { wx.required=item.kind !== 'manager'; wx.readOnly=item.kind === 'manager'; }
+                        box.style.display='none';
+                    });
+                    box.append(row);
+                }
+                if (!data.length) { box.textContent='未找到匹配的顾客或店长'; }
+                box.style.display='block';
+            } catch(error) { if(current===generation) {box.textContent='检索失败，请稍后重试';box.style.display='block';} }
+        }
+        for (const input of [name,wx]) {
+            input.addEventListener('input', () => {
+                identity.value=''; ++generation; if(badge) badge.textContent='';
+                if(role==='complainant') {wx.required=true;wx.readOnly=false;}
+                clearTimeout(timer);timer=setTimeout(() => search(input),220);
+            });
+            input.addEventListener('focus', () => { if (!identity.value) {clearTimeout(timer);timer=setTimeout(() => search(input),220);} });
+        }
+        document.addEventListener('click', event => {if (!name.parentElement.contains(event.target)) box.style.display='none';});
+    }
     function openEditCustomerComplaintModal(button) {
-        const form = document.getElementById('editCustomerComplaintForm');
-        if (!form || !button) return;
-
-        const recordId = button.dataset.recordId || '';
-        form.action = `/customer-complaints/${encodeURIComponent(recordId)}/update`;
-
-        document.getElementById('edit_complaint_complained_customer_id').value = button.dataset.complainedCustomerId || '';
-        document.getElementById('edit_complaint_complained_nickname').value = button.dataset.complainedNickname || '';
-        document.getElementById('edit_complaint_complained_wechat').value = button.dataset.complainedWechat || '';
-        document.getElementById('edit_complaint_complainant_nickname').value = button.dataset.complainantNickname || '';
-        document.getElementById('edit_complaint_complainant_wechat').value = button.dataset.complainantWechat || '';
-        document.getElementById('edit_complaint_date').value = button.dataset.complaintDate || '';
-        document.getElementById('edit_complaint_content').value = button.dataset.complaintContent || '';
-
+        const form=document.getElementById('editCustomerComplaintForm');
+        form.action=`/customer-complaints/${encodeURIComponent(button.dataset.recordId)}/update`;
+        form.elements.store.value=button.dataset.storeName || '';
+        const mapping={complained_customer_id:'complainedCustomerId',complained_nickname:'complainedNickname',
+            complained_wechat:'complainedWechat',complainant_nickname:'complainantNickname',
+            complainant_wechat:'complainantWechat',complainant_user_id:'complainantUserId',
+            related_customer_id:'relatedCustomerId',related_nickname:'relatedNickname',related_wechat:'relatedWechat',
+            date:'complaintDate',kind:'complaintKind',content:'complaintContent'};
+        for(const [field,key] of Object.entries(mapping)) document.getElementById('edit_complaint_'+field).value=button.dataset[key] || '';
+        const isManager=!!button.dataset.complainantUserId;
+        document.getElementById('edit_complaint_complainant_role').textContent=isManager?'店长':'';
+        document.getElementById('edit_complaint_complainant_wechat').required=!isManager;
+        document.getElementById('edit_complaint_complainant_wechat').readOnly=isManager;
+        updateComplaintFields('edit_complaint');
         bootstrap.Modal.getOrCreateInstance(document.getElementById('editCustomerComplaintModal')).show();
     }
 
@@ -2108,7 +2103,7 @@
                         </div>
                         <div class="small text-muted text-nowrap">${escapeHtml(item.created_by || '')}</div>
                     </div>
-                    <div class="mt-2 text-dark" style="white-space: pre-line;">${escapeHtml(item.complaint_content || '')}</div>
+                    <div class="mt-2 text-dark" style="white-space: pre-line;">${escapeHtml(item.complaint_content || '')}${item.related_nickname ? ' · 关联：' + escapeHtml(item.related_nickname) : ''}</div>
                 </div>
             `;
         });

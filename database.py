@@ -180,6 +180,64 @@ class Store(SQLModel, table=True):
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)
 
+
+class GameParticipantNoteBalance(SQLModel, table=True):
+    """只跟踪功能启用后参与人备注的记账状态，不回填历史余额。"""
+    __tablename__ = "gameparticipantnotebalance"
+
+    game_id: int = Field(primary_key=True)
+    slot: int = Field(primary_key=True)
+    store_name: str
+    nickname: str = ""
+    wechat_id: str = ""
+    note: str = ""
+    # 使用分保存已实际入账的押金及待结清欠款。
+    wechat_deposit_cents: int = 0
+    alipay_deposit_cents: int = 0
+    debt_cents: int = 0
+    updated_at: datetime = Field(default_factory=datetime.now)
+
+
+class StoreBalanceChangeRecord(SQLModel, table=True):
+    """门店微信/支付宝余额的不可变审计流水。"""
+    __tablename__ = "storebalancechangerecord"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    store_name: str = Field(index=True)
+
+    # manual_entry / manual_entry_reversal / manual_adjustment /
+    # game / maintenance / participant_note
+    source_type: str = Field(index=True)
+    source_id: Optional[int] = Field(default=None, index=True)
+    original_record_id: Optional[int] = Field(default=None, index=True)
+
+    direction: str = Field(default="adjustment", index=True)
+    account: str = Field(default="mixed", index=True)
+    item_type: Optional[str] = Field(default=None, index=True)
+    operation_content: str
+    remark: Optional[str] = None
+
+    wechat_delta: float = Field(default=0.0)
+    alipay_delta: float = Field(default=0.0)
+    wechat_balance_before: float = Field(default=0.0)
+    wechat_balance_after: float = Field(default=0.0)
+    alipay_balance_before: float = Field(default=0.0)
+    alipay_balance_after: float = Field(default=0.0)
+
+    game_serial_number: Optional[int] = Field(default=None, index=True)
+    order_start_time: Optional[str] = None
+    room_name: Optional[str] = None
+    payment_status: Optional[str] = None
+    earned_difference: float = Field(default=0.0)
+
+    operator_name: str = Field(default="系统", index=True)
+    operated_at: datetime = Field(default_factory=datetime.now, index=True)
+
+    is_reversed: bool = Field(default=False, index=True)
+    reversed_at: Optional[datetime] = None
+    reversed_by: Optional[str] = None
+    reversal_record_id: Optional[int] = Field(default=None, index=True)
+
 # === 包间与门店配置表（增强） ===
 class Room(SQLModel, table=True):
     """
@@ -367,12 +425,71 @@ class CustomerComplaintRecord(SQLModel, table=True):
     complainant_nickname: str = Field(index=True)
     complainant_wechat_id: str = Field(index=True)
 
+    complaint_kind: str = Field(default="", index=True)
+    complainant_user_id: Optional[int] = Field(default=None, index=True)
+    related_customer_id: Optional[int] = Field(default=None, index=True)
+    related_nickname: str = ""
+    related_wechat_id: str = Field(default="", index=True)
+    occurred_at: Optional[datetime] = Field(default=None, index=True)
+    source_event_key: Optional[str] = Field(default=None, unique=True, index=True)
+    revision: int = 1
+    voided_at: Optional[datetime] = None
+    voided_by: Optional[str] = None
     complaint_content: str
     complaint_date: date = Field(default_factory=date.today, index=True)
 
     source_game_id: Optional[int] = Field(default=None, foreign_key="gamerecord.id", index=True)
     created_at: datetime = Field(default_factory=datetime.now, index=True)
     created_by: Optional[str] = Field(default=None, index=True)
+
+
+class CustomerRestriction(SQLModel, table=True):
+    """投诉产生的品牌黑名单历史；独立于人工黑名单，解封不删除证据。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    event_key: str = Field(unique=True, index=True)
+    trigger_complaint_id: int = Field(index=True)
+    complaint_kind: str = Field(index=True)
+    rule_code: str
+    customer_id: Optional[int] = Field(default=None, index=True)
+    wechat_id: str = Field(index=True)
+    nickname: str
+    related_customer_id: Optional[int] = Field(default=None, index=True)
+    related_wechat_id: str = Field(default="", index=True)
+    related_nickname: str = ""
+    restriction_type: str = Field(default="all", index=True)
+    evidence_json: str = "[]"
+    reason: str
+    started_at: datetime = Field(default_factory=datetime.now)
+    expires_at: Optional[datetime] = Field(default=None, index=True)
+    is_active: bool = Field(default=True, index=True)
+    revoked_at: Optional[datetime] = None
+    revoked_by: Optional[str] = None
+    revoked_by_user_id: Optional[int] = None
+
+
+class CustomerDebtEpisode(SQLModel, table=True):
+    """上线后新登记的一笔欠款；改金额不重置起算时间，结清不抹除超时投诉。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    game_id: int = Field(index=True)
+    slot: int
+    customer_id: Optional[int] = Field(default=None, index=True)
+    wechat_id: str = Field(index=True)
+    nickname: str
+    store_name: str
+    amount_cents: int
+    started_at: datetime = Field(default_factory=datetime.now, index=True)
+    started_by: str
+    settled_at: Optional[datetime] = Field(default=None, index=True)
+    delay_recorded: bool = False
+    default_recorded: bool = False
+
+
+class ComplaintRulesActivation(SQLModel, table=True):
+    """一次性切换标记，确保重复启动不清空新投诉或回填旧欠款。"""
+    id: int = Field(default=1, primary_key=True)
+    activated_at: datetime = Field(default_factory=datetime.now)
+    removed_legacy_count: int = 0
+    backup_path: str = ""
 
 
 class ContactCustomerFollowup(SQLModel, table=True):
@@ -1750,6 +1867,7 @@ def create_db_and_tables():
     migrate_customer_store_link_table()
     migrate_customer_deposit_exemption_table()
     migrate_customer_complaint_record_table()
+    migrate_complaint_rules()
     migrate_contact_customer_followup_table()
     migrate_store_wechat_restriction_event_table()
     migrate_cancelled_game_contact_snapshot_table()
@@ -1875,6 +1993,48 @@ def migrate_customer_complaint_record_table():
                 CREATE INDEX IF NOT EXISTS ix_customercomplaintrecord_{col_name}
                 ON customercomplaintrecord ({col_name})
             """))
+
+
+def migrate_complaint_rules(db_engine=None, backup_dir=None):
+    """获授权的一次性旧投诉清理：先完整备份被删行，失败则不删除。"""
+    import json
+    import os
+    import uuid
+    from pathlib import Path
+
+    target_engine = db_engine if db_engine is not None else engine
+    additions = {
+        "complaint_kind": "TEXT NOT NULL DEFAULT ''",
+        "complainant_user_id": "INTEGER", "related_customer_id": "INTEGER",
+        "related_nickname": "TEXT NOT NULL DEFAULT ''", "related_wechat_id": "TEXT NOT NULL DEFAULT ''",
+        "occurred_at": "DATETIME", "source_event_key": "TEXT", "revision": "INTEGER NOT NULL DEFAULT 1",
+        "voided_at": "DATETIME", "voided_by": "TEXT",
+    }
+    with target_engine.begin() as conn:
+        conn.execute(text("BEGIN IMMEDIATE"))
+        columns = {r[1] for r in conn.execute(text("PRAGMA table_info(customercomplaintrecord)"))}
+        for name, definition in additions.items():
+            if name not in columns:
+                conn.execute(text(f"ALTER TABLE customercomplaintrecord ADD COLUMN {name} {definition}"))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_complaint_source_event ON customercomplaintrecord(source_event_key)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_complaint_kind_identity_time ON customercomplaintrecord(complaint_kind, complained_wechat_id, occurred_at)"))
+        if conn.execute(text("SELECT id FROM complaintrulesactivation WHERE id=1")).first():
+            return
+        rows = [dict(r) for r in conn.execute(text("SELECT * FROM customercomplaintrecord")).mappings()]
+        now = datetime.now()
+        backup_path = ""
+        if rows:
+            base = Path(backup_dir) if backup_dir else Path(target_engine.url.database).resolve().parent / "backups" / "complaints"
+            base.mkdir(parents=True, exist_ok=True)
+            path = base / f"before-complaint-rules-{now:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.json"
+            with path.open("x", encoding="utf-8") as output:
+                json.dump({"created_at": now.isoformat(), "count": len(rows), "records": rows}, output, ensure_ascii=False, indent=2, default=str)
+                output.flush()
+                os.fsync(output.fileno())
+            backup_path = str(path)
+        conn.execute(text("DELETE FROM customercomplaintrecord"))
+        conn.execute(text("INSERT INTO complaintrulesactivation(id, activated_at, removed_legacy_count, backup_path) VALUES (1,:now,:count,:path)"),
+                     {"now":now, "count":len(rows), "path":backup_path})
 
 
 def migrate_blacklist_bidirectional_records():

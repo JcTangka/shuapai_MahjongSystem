@@ -9,6 +9,8 @@ from xml.sax.saxutils import escape
 from urllib.parse import quote
 
 import calendar
+import logging
+import complaint_rules
 import json
 import math
 import re
@@ -24,8 +26,9 @@ from typing import Optional, List, Tuple, Dict
 import itertools
 
 #  导入数据库模型
-from database import (GameRecord, GamePaymentItem, Store, Room, User,
+from database import (GameRecord, GamePaymentItem, Store, StoreBalanceChangeRecord, GameParticipantNoteBalance, Room, User,
                       Customer, CustomerStoreLink, CustomerDepositExemption, CustomerComplaintRecord,
+                      CustomerRestriction, CustomerDebtEpisode, ComplaintRulesActivation,
                       Blacklist, BrandBlacklistEntry, PlayFrequency, CustomerPlayTypeStat,
                       GameSmokeSetting, CustomerRecommendationBlock, CustomerRecommendationTimeBucketStat,
                       RecommendationHolidayDate, RecommendationPreferenceSnapshot, RecommendationPoolSnapshot,
@@ -5612,6 +5615,10 @@ STORE_BALANCE_ACCOUNTS = {
     STORE_BALANCE_ACCOUNT_WECHAT,
     STORE_BALANCE_ACCOUNT_ALIPAY,
 }
+STORE_BALANCE_ENTRY_ITEMS = {
+    "income": {"加时费", "补差价", "客赠"},
+    "expense": {"打款大总管"},
+}
 
 ACTIVE_PAYMENT_TYPES = (
     PAYMENT_TYPE_ENTERPRISE_WECHAT,
@@ -5660,6 +5667,43 @@ def _store_balance_payload(store_obj: Optional[Store]) -> dict:
     }
 
 
+def _store_balance_change_payload(
+        record: StoreBalanceChangeRecord,
+        *,
+        can_reverse: bool = False,
+) -> dict:
+    return {
+        "id": record.id,
+        "store_name": record.store_name,
+        "source_type": record.source_type,
+        "source_id": record.source_id,
+        "original_record_id": record.original_record_id,
+        "direction": record.direction,
+        "account": record.account,
+        "item_type": record.item_type or "",
+        "operation_content": record.operation_content,
+        "remark": record.remark or "",
+        "wechat_delta": _round_money(record.wechat_delta),
+        "alipay_delta": _round_money(record.alipay_delta),
+        "wechat_balance_before": _round_money(record.wechat_balance_before),
+        "wechat_balance_after": _round_money(record.wechat_balance_after),
+        "alipay_balance_before": _round_money(record.alipay_balance_before),
+        "alipay_balance_after": _round_money(record.alipay_balance_after),
+        "game_serial_number": record.game_serial_number,
+        "order_start_time": record.order_start_time or "",
+        "room_name": record.room_name or "",
+        "payment_status": record.payment_status or "",
+        "earned_difference": _round_money(record.earned_difference),
+        "operator_name": record.operator_name,
+        "operated_at": record.operated_at.strftime("%Y-%m-%d %H:%M:%S"),
+        "is_reversed": bool(record.is_reversed),
+        "reversed_at": record.reversed_at.strftime("%Y-%m-%d %H:%M:%S") if record.reversed_at else "",
+        "reversed_by": record.reversed_by or "",
+        "reversal_record_id": record.reversal_record_id,
+        "can_reverse": bool(can_reverse),
+    }
+
+
 def _apply_store_balance_delta(
         session: Session,
         store_name: str,
@@ -5667,12 +5711,42 @@ def _apply_store_balance_delta(
         wechat_delta: float = 0.0,
         alipay_delta: float = 0.0,
         operator_name: str = "",
-) -> None:
+        source_type: str = "system",
+        source_id: Optional[int] = None,
+        original_record_id: Optional[int] = None,
+        direction: str = "",
+        item_type: Optional[str] = None,
+        operation_content: str = "",
+        remark: Optional[str] = None,
+        game_serial_number: Optional[int] = None,
+        order_start_time: Optional[str] = None,
+        room_name: Optional[str] = None,
+        payment_status: Optional[str] = None,
+        earned_difference: float = 0.0,
+) -> Optional[StoreBalanceChangeRecord]:
     store_name = _normalize_text(store_name)
     wechat_delta = _round_money(wechat_delta)
     alipay_delta = _round_money(alipay_delta)
     if not store_name or (wechat_delta == 0 and alipay_delta == 0):
-        return
+        return None
+
+    balance_row = session.execute(
+        text("""
+            SELECT COALESCE(wechat_balance, 0) AS wechat_balance,
+                   COALESCE(alipay_balance, 0) AS alipay_balance
+            FROM store
+            WHERE name = :store_name
+        """),
+        {"store_name": store_name},
+    ).mappings().first()
+    if not balance_row:
+        raise ValueError(f"门店不存在，无法更新余额：{store_name}")
+
+    wechat_before = _round_money(balance_row["wechat_balance"])
+    alipay_before = _round_money(balance_row["alipay_balance"])
+    wechat_after = _round_money(wechat_before + wechat_delta)
+    alipay_after = _round_money(alipay_before + alipay_delta)
+    operated_at = datetime.now()
 
     result = session.execute(
         text("""
@@ -5687,13 +5761,203 @@ def _apply_store_balance_delta(
         {
             "wechat_delta": wechat_delta,
             "alipay_delta": alipay_delta,
-            "updated_at": datetime.now(),
+            "updated_at": operated_at,
             "updated_by": _normalize_text(operator_name) or "系统",
             "store_name": store_name,
         },
     )
     if result.rowcount != 1:
         raise ValueError(f"门店不存在，无法更新余额：{store_name}")
+
+    if wechat_delta and alipay_delta:
+        account = "mixed"
+    elif wechat_delta:
+        account = STORE_BALANCE_ACCOUNT_WECHAT
+    else:
+        account = STORE_BALANCE_ACCOUNT_ALIPAY
+
+    if not direction:
+        deltas = [value for value in (wechat_delta, alipay_delta) if value]
+        if deltas and all(value > 0 for value in deltas):
+            direction = "income"
+        elif deltas and all(value < 0 for value in deltas):
+            direction = "expense"
+        else:
+            direction = "adjustment"
+
+    record = StoreBalanceChangeRecord(
+        store_name=store_name,
+        source_type=_normalize_text(source_type) or "system",
+        source_id=source_id,
+        original_record_id=original_record_id,
+        direction=direction,
+        account=account,
+        item_type=_normalize_text(item_type) or None,
+        operation_content=_normalize_text(operation_content) or "门店余额变动",
+        remark=_normalize_text(remark) or None,
+        wechat_delta=wechat_delta,
+        alipay_delta=alipay_delta,
+        wechat_balance_before=wechat_before,
+        wechat_balance_after=wechat_after,
+        alipay_balance_before=alipay_before,
+        alipay_balance_after=alipay_after,
+        game_serial_number=game_serial_number,
+        order_start_time=_normalize_text(order_start_time) or None,
+        room_name=_normalize_text(room_name) or None,
+        payment_status=_normalize_text(payment_status) or None,
+        earned_difference=_round_money(earned_difference),
+        operator_name=_normalize_text(operator_name) or "系统",
+        operated_at=operated_at,
+    )
+    session.add(record)
+    session.flush()
+    return record
+
+
+# 备注金额只支持正数、最多两位小数；不把负数、科学计数法或残缺金额截断记账。
+_PARTICIPANT_NOTE_AMOUNT = r"([0-9]{1,9}(?:\.[0-9]{1,2})?)(?![\dA-Za-z_.．]|[,，]\d)"
+_PARTICIPANT_NOTE_PATTERNS = {
+    "wechat": re.compile(r"微信押金余额\s*" + _PARTICIPANT_NOTE_AMOUNT),
+    "alipay": re.compile(r"支付宝押金余额\s*" + _PARTICIPANT_NOTE_AMOUNT),
+    "debt": re.compile(r"欠\s*" + _PARTICIPANT_NOTE_AMOUNT + r"\s*包间费"),
+}
+
+
+def _parse_participant_balance_note(note: Optional[str], *, strict: bool = True) -> dict:
+    """识别备注中的独立条款；每种条款最多一条，返回以分为单位的金额。"""
+    note = _normalize_text(note)
+    result = {}
+    for kind, pattern in _PARTICIPANT_NOTE_PATTERNS.items():
+        matches = list(pattern.finditer(note))
+        if kind == "debt":
+            expected = len(re.findall(r"欠[^欠]*?包间费", note))
+        else:
+            expected = note.count("微信押金余额" if kind == "wechat" else "支付宝押金余额")
+        if len(matches) != expected or len(matches) > 1:
+            if strict:
+                raise ValueError("收款备注格式不正确：请填写支付宝押金余额xxx、微信押金余额xxx或欠xxx包间费；每种最多一条，金额为正数且最多两位小数")
+            continue
+        if matches:
+            cents = int(Decimal(matches[0].group(1)) * 100)
+            if cents <= 0:
+                if strict:
+                    raise ValueError("收款备注金额必须大于0；结清或退回押金时请删除对应条款")
+                continue
+            result[kind] = cents
+    return result
+
+
+def _game_participant_balance_snapshot(game: GameRecord) -> dict:
+    return {
+        slot: {
+            "nickname": _normalize_text(getattr(game, f"player_{slot}")),
+            "wechat_id": _normalize_text(getattr(game, f"player_{slot}_wechat")),
+            "note": _normalize_text(getattr(game, f"player_{slot}_note")),
+        }
+        for slot in range(1, 5)
+    }
+
+
+def _sync_participant_note_balances(
+        session: Session,
+        game: GameRecord,
+        old_players: dict,
+        *,
+        operator_name: str,
+) -> None:
+    """在调用方 BEGIN IMMEDIATE 事务内同步备注、余额和流水；此处不提交。
+
+    无状态的旧备注仅作为比较基线，绝不补记。旧押金减少时最多扣回
+    本功能已实际入账的部分；旧欠款不生成结清收入。更换参与人不是结清。
+    """
+    if game.status != "formed" or game.record_source not in (FORMED_SOURCE_NORMAL, FORMED_SOURCE_OVERFLOW):
+        return
+    current_players = _game_participant_balance_snapshot(game)
+    # 先完整校验，再产生任何备注流水。已有历史格式不阻塞无关编辑。
+    parsed_players = {
+        slot: _parse_participant_balance_note(
+            player["note"], strict=player["note"] != old_players.get(slot, {}).get("note", "")
+        )
+        for slot, player in current_players.items()
+    }
+    for slot, player in current_players.items():
+        old_player = old_players.get(slot, {})
+        state = session.get(GameParticipantNoteBalance, (game.id, slot))
+        identity_changed = bool(old_player) and (
+            old_player.get("nickname", "") != player["nickname"]
+            or old_player.get("wechat_id", "") != player["wechat_id"]
+        )
+        if identity_changed:
+            # 现有编辑逻辑在替换/删除参与人时会自动清空备注；不把它当作收款。
+            if state:
+                session.delete(state)
+            continue
+        new_amounts = parsed_players[slot]
+        if new_amounts and not (player["nickname"] and player["wechat_id"]):
+            raise ValueError(f"参与人{slot}的收款备注需要先填写昵称和微信号")
+        if state and (state.nickname != player["nickname"] or state.wechat_id != player["wechat_id"]):
+            # 兼容其他入口替换过参与人，不能沿用前一位的已入账金额。
+            state.wechat_deposit_cents = state.alipay_deposit_cents = state.debt_cents = 0
+            state.note = old_player.get("note", "")
+        previous_note = state.note if state else old_player.get("note", "")
+        old_amounts = _parse_participant_balance_note(previous_note, strict=False)
+        if not state and not old_amounts and not new_amounts:
+            continue
+        if not state:
+            state = GameParticipantNoteBalance(game_id=game.id, slot=slot, store_name=game.store_name)
+
+        common = {
+            "operator_name": operator_name,
+            "source_type": "participant_note",
+            "source_id": game.id,
+            "game_serial_number": game.serial_number,
+            "order_start_time": game.order_start_time,
+            "room_name": game.room_name,
+        }
+        for account, label in (("wechat", "微信"), ("alipay", "支付宝")):
+            field = f"{account}_deposit_cents"
+            credited = getattr(state, field)
+            target = max(0, credited + new_amounts.get(account, 0) - old_amounts.get(account, 0))
+            remark = f"{player['nickname']}参与人备注：{previous_note or '无'} → {player['note'] or '已清空'}"
+            # 变更归属门店时，仅迁移本功能已经入账的押金。
+            changes = [(game.store_name, target - credited, "")]
+            if state.store_name != game.store_name:
+                changes = [(state.store_name, -credited, "（原门店转出）"),
+                           (game.store_name, target, "（新门店转入）")]
+            for target_store, delta, suffix in changes:
+                if delta:
+                    _apply_store_balance_delta(
+                        session, target_store, **{f"{account}_delta": delta / 100},
+                        item_type="参与人押金",
+                        operation_content=f"{player['nickname']}参与人{label}押金{'增加' if delta > 0 else '减少'}{Decimal(abs(delta)) / 100:f}元{suffix}",
+                        remark=remark, **common,
+                    )
+            setattr(state, field, target)
+
+        complaint_rules.sync_debt_episode(
+            session, game, slot, player, old_amounts, new_amounts, operator_name,
+        )
+
+        if "debt" not in new_amounts and state.debt_cents:
+            settled = f"{player['nickname']}参与人已结清{Decimal(state.debt_cents) / 100:f}元欠款"
+            _apply_store_balance_delta(
+                session, game.store_name, wechat_delta=state.debt_cents / 100,
+                item_type="包间费欠款结清", operation_content="参与人包间费欠款结清（微信收款）",
+                remark=settled, **common,
+            )
+            state.debt_cents = 0
+        elif "debt" in new_amounts:
+            # 修改欠款金额仅更新待结清金额，不假定差额已收到。
+            if state.debt_cents or new_amounts["debt"] != old_amounts.get("debt", 0):
+                state.debt_cents = new_amounts["debt"]
+
+        state.store_name = game.store_name
+        state.nickname = player["nickname"]
+        state.wechat_id = player["wechat_id"]
+        state.note = player["note"]
+        state.updated_at = datetime.now()
+        session.add(state)
+    session.flush()
 
 
 def _game_store_balance_targets(
@@ -5759,6 +6023,57 @@ def _sync_game_store_balance(
     previous_wechat_net = _round_money(previous_wechat - previous_expense)
     target_wechat_net = _round_money(target_wechat - target_expense)
 
+    source = _normalize_text(game.record_source) or FORMED_SOURCE_NORMAL
+    earned_difference = max(
+        _round_money(target_wechat + target_alipay - _safe_float(game.room_fee)),
+        0.0,
+    )
+    if game.is_payAll:
+        payment_status = "已收齐"
+        if earned_difference > 0:
+            payment_status += f"（赚取差额 ¥{earned_difference:.2f}）"
+    else:
+        payment_status = "未收齐"
+
+    external_store = _normalize_text(game.external_store_name) or "未填写"
+    external_room = _normalize_text(game.room_name) or "未填写"
+    receipt_changed = target_wechat != previous_wechat or target_alipay != previous_alipay
+    expense_changed = target_expense != previous_expense
+    if force_inactive:
+        operation_content = (
+            f"订单余额冲回：微信收款 ¥{previous_wechat:.2f}、"
+            f"支付宝收款 ¥{previous_alipay:.2f}"
+        )
+        if source == FORMED_SOURCE_OVERFLOW and previous_expense:
+            operation_content += f"、溢出预定支出 ¥{previous_expense:.2f}"
+    elif source == FORMED_SOURCE_OVERFLOW and expense_changed and not receipt_changed:
+        operation_content = (
+            f"门店订单溢出预定：预定外部门店【{external_store}】，"
+            f"外部门店包间【{external_room}】，预定金额 ¥{target_expense:.2f}"
+        )
+    else:
+        operation_content = (
+            f"订单结算：微信收款 ¥{target_wechat:.2f}、"
+            f"支付宝收款 ¥{target_alipay:.2f}"
+        )
+        if source == FORMED_SOURCE_OVERFLOW and expense_changed:
+            operation_content += (
+                f"；溢出预定【{external_store} / {external_room}】"
+                f"支出调整为 ¥{target_expense:.2f}"
+            )
+
+    change_kwargs = {
+        "source_type": "game",
+        "source_id": game.id,
+        "operation_content": operation_content,
+        "remark": _normalize_text(game.table_note) or _normalize_text(game.tags) or None,
+        "game_serial_number": game.serial_number,
+        "order_start_time": game.order_start_time,
+        "room_name": game.room_name,
+        "payment_status": payment_status,
+        "earned_difference": earned_difference,
+    }
+
     if previous_store and previous_store != target_store:
         _apply_store_balance_delta(
             session,
@@ -5766,6 +6081,10 @@ def _sync_game_store_balance(
             wechat_delta=-previous_wechat_net,
             alipay_delta=-previous_alipay,
             operator_name=operator_name,
+            **{
+                **change_kwargs,
+                "operation_content": f"{operation_content}（原门店转出）",
+            },
         )
         _apply_store_balance_delta(
             session,
@@ -5773,6 +6092,10 @@ def _sync_game_store_balance(
             wechat_delta=target_wechat_net,
             alipay_delta=target_alipay,
             operator_name=operator_name,
+            **{
+                **change_kwargs,
+                "operation_content": f"{operation_content}（新门店转入）",
+            },
         )
     else:
         _apply_store_balance_delta(
@@ -5781,6 +6104,7 @@ def _sync_game_store_balance(
             wechat_delta=_round_money(target_wechat_net - previous_wechat_net),
             alipay_delta=_round_money(target_alipay - previous_alipay),
             operator_name=operator_name,
+            **change_kwargs,
         )
 
     game.balance_accounting_initialized = True
@@ -5831,12 +6155,26 @@ def _sync_maintenance_store_balance(
         return
 
     def apply_expense(store_name: str, account: str, expense_delta: float) -> None:
+        if force_inactive:
+            content = f"撤销人情维护支出：{_normalize_text(record.gift_name) or '未填写事项'}"
+        elif expense_delta < 0:
+            content = f"人情维护支出调整冲回：{_normalize_text(record.gift_name) or '未填写事项'}"
+        else:
+            content = f"人情维护支出：{_normalize_text(record.gift_name) or '未填写事项'}"
+        change_kwargs = {
+            "source_type": "maintenance",
+            "source_id": record.id,
+            "item_type": _normalize_text(record.gift_name) or None,
+            "operation_content": content,
+            "remark": _normalize_text(record.reason) or None,
+        }
         if account == STORE_BALANCE_ACCOUNT_WECHAT:
             _apply_store_balance_delta(
                 session,
                 store_name,
                 wechat_delta=-expense_delta,
                 operator_name=operator_name,
+                **change_kwargs,
             )
         elif account == STORE_BALANCE_ACCOUNT_ALIPAY:
             _apply_store_balance_delta(
@@ -5844,6 +6182,7 @@ def _sync_maintenance_store_balance(
                 store_name,
                 alipay_delta=-expense_delta,
                 operator_name=operator_name,
+                **change_kwargs,
             )
 
     if previous_store != target_store or previous_account != target_account:
@@ -6644,23 +6983,40 @@ def _get_active_brand_blacklist_entry_by_identity(
     return None
 
 
-def _check_brand_blacklist_for_slots(session: Session, slots: List[dict]) -> Tuple[bool, str]:
-    """
-    品牌黑名单校验：
-    任一参与人命中品牌黑名单，则整单禁止创建/修改。
-    """
+def _same_game_details_for_note_edit(game, store_name, start_time_full, room_name, stakes, game_type,
+                                     order_start_time_full=None):
+    # Stored reservations use MM-DD HH:MM; compare parsed dates rather than display strings.
+    try:
+        reservation = (datetime.strptime(start_time_full, "%Y-%m-%dT%H:%M")
+                       if start_time_full else _game_reservation_dt(game))
+    except ValueError:
+        return False
+    same_order_start = (order_start_time_full is None or
+                        _parse_optional_order_start_time(order_start_time_full) == game.order_start_time)
+    return (game.status == "formed" and game.store_name == store_name
+            and reservation == _game_reservation_dt(game) and same_order_start
+            and _normalize_text(room_name) == _normalize_text(game.room_name)
+            and _normalize_text(stakes) == _normalize_text(game.stakes)
+            and _normalize_text(game_type) == _normalize_text(game.game_type))
+
+
+def _check_brand_blacklist_for_slots(session: Session, slots: List[dict], existing_game=None) -> Tuple[bool, str]:
+    complaint_rules.process_due_debts(session)
+    # 已有同一桌人员不变的备注/结算编辑仍可进行，不能因黑名单阻止欠款结清。
+    if existing_game and all(
+        _normalize_text(s.get("wechat")) == _normalize_text(getattr(existing_game, f"player_{s['idx']}_wechat"))
+        and _normalize_text(s.get("name")) == _normalize_text(getattr(existing_game, f"player_{s['idx']}"))
+        for s in slots
+    ):
+        return True, ""
+    conflicts = complaint_rules.restriction_conflicts(session, slots)
+    if conflicts:
+        return False, "；".join(dict.fromkeys(c["reason"] for c in conflicts))
     for s in slots:
-        entry = _get_active_brand_blacklist_entry_by_identity(
-            session=session,
-            nickname=s.get("name"),
-            wechat_id=s.get("wechat")
-        )
+        entry = _get_active_brand_blacklist_entry_by_identity(session, s.get("name"), s.get("wechat"))
         if entry:
             display_name = _normalize_text(s.get("name")) or entry.nickname or "该用户"
-            display_wx = _normalize_text(s.get("wechat")) or entry.wechat_id or "未填写微信号"
-            reason = _normalize_text(entry.reason) or "未填写原因"
-            return False, f"参与人【{display_name} / {display_wx}】已被加入品牌黑名单，原因：{reason}，无法创建/修改本牌局"
-
+            return False, f"参与人【{display_name} / {entry.wechat_id}】已被加入品牌黑名单，原因：{entry.reason}；永久限制（仅管理员可解除），无法组局"
     return True, ""
 
 
@@ -7842,6 +8198,10 @@ def _build_game_recommendations_legacy(
         if _normalize_text(row.wechat_id)
     } if candidate_wechat_ids else set()
 
+    brand_blacklisted_wechats.update(complaint_rules.blocked_wechats(
+        session, [c.wechat_id for c in session.exec(select(Customer).where(Customer.id.in_(list(existing_player_ids)))).all()]
+    ))
+
     conflict_customer_ids = set()
     if existing_player_ids and candidate_customer_ids:
         relevant_ids = list(set(candidate_customer_ids) | existing_player_ids)
@@ -7866,6 +8226,7 @@ def _build_game_recommendations_legacy(
     if candidate_customer_ids or candidate_wechat_ids:
         complaint_rows = session.exec(
             select(CustomerComplaintRecord).where(
+                CustomerComplaintRecord.voided_at == None,
                 or_(
                     CustomerComplaintRecord.complained_customer_id.in_(candidate_customer_ids),
                     CustomerComplaintRecord.complained_wechat_id.in_(candidate_wechat_ids),
@@ -8210,6 +8571,10 @@ def build_game_recommendations(
         ).all()
         if _normalize_text(row.wechat_id)
     }
+
+    brand_blacklisted_wechats.update(complaint_rules.blocked_wechats(
+        session, [c.wechat_id for c in session.exec(select(Customer).where(Customer.id.in_(list(existing_player_ids)))).all()]
+    ))
 
     conflict_customer_ids = set()
     if existing_player_ids:
@@ -12329,12 +12694,50 @@ def _start_recommendation_snapshot_scheduler() -> None:
     thread.start()
 
 
+_complaint_scheduler_stop = threading.Event()
+_complaint_scheduler_thread = None
+
+
+def _run_complaint_rules_check():
+    with Session(engine) as rule_session:
+        _begin_immediate_write(rule_session)
+        complaint_rules.process_due_debts(rule_session)
+        rule_session.commit()
+
+
+def _complaint_rules_scheduler_loop():
+    while not _complaint_scheduler_stop.wait(60):
+        try:
+            _run_complaint_rules_check()
+        except Exception:
+            logging.exception("投诉规则定时检查失败，将在下一次重试")
+
+
+def _start_complaint_rules_scheduler():
+    global _complaint_scheduler_thread
+    _run_complaint_rules_check()
+    if _complaint_scheduler_thread and _complaint_scheduler_thread.is_alive():
+        return
+    _complaint_scheduler_stop.clear()
+    _complaint_scheduler_thread = threading.Thread(target=_complaint_rules_scheduler_loop,
+                                                  name="complaint-rules", daemon=True)
+    _complaint_scheduler_thread.start()
+
+
+@app.on_event("shutdown")
+def stop_complaint_rules_scheduler():
+    _complaint_scheduler_stop.set()
+    if _complaint_scheduler_thread:
+        _complaint_scheduler_thread.join(timeout=2)
+
+
 # 初始化数据库 (第一次运行时会自动建表)
 # 初始化管理员
 # 修改 startup 事件：增加初始化默认包间数据的逻辑
 @app.on_event("startup")
 def on_startup():
     create_db_and_tables()
+    _start_complaint_rules_scheduler()
     with Session(engine) as session:
         needs_recommendation_snapshot_refresh = _recommendation_snapshot_needs_startup_refresh(session)
     if needs_recommendation_snapshot_refresh:
@@ -19839,6 +20242,7 @@ async def validate_unformed_game_players(
     if not user:
         raise HTTPException(status_code=401, detail="请先登录")
 
+    _begin_immediate_write(session)
     slots = _normalize_player_slots(
         player_1, player_2, player_3, player_4,
         player_1_wechat, player_2_wechat, player_3_wechat, player_4_wechat
@@ -19851,6 +20255,14 @@ async def validate_unformed_game_players(
         legacy_wechat_by_index=_game_legacy_wechat_by_index(existing_game),
     )
 
+    if ok:
+        ok, msg = _check_brand_blacklist_for_slots(
+            session, slots, existing_game=existing_game if existing_game and existing_game.status=="formed" else None,
+        )
+        if not ok:
+            indices=[s["idx"] for s in slots if s["wechat"] or s["name"]]
+            error_type="brand_restriction"
+    session.commit()
     return JSONResponse({
         "ok": ok,
         "message": msg,
@@ -19970,6 +20382,8 @@ async def add_game(
 ):
     if not user:
         return RedirectResponse(url="/login?error=请先登录", status_code=303)
+
+    _begin_immediate_write(session)
 
     # 1. 门店合法性校验
     store_obj = get_store_by_name(session, store_name)
@@ -20229,6 +20643,9 @@ async def update_game_status(
             game.player_1_wechat, game.player_2_wechat,
             game.player_3_wechat, game.player_4_wechat,
         )
+        allowed, restriction_message = _check_brand_blacklist_for_slots(session, slots)
+        if not allowed:
+            return RedirectResponse(url="/?" + urlencode({"store":store,"error":restriction_message}), status_code=303)
         conflict_message = _new_customer_pull_replacement_conflict_message(
             session, game.id, slots
         )
@@ -20358,6 +20775,7 @@ async def update_game_status(
             operator_name=operator_name,
             force_inactive=True,
         )
+        session.execute(delete(GameParticipantNoteBalance).where(GameParticipantNoteBalance.game_id == game.id))
         session.delete(game)
         session.flush()
         sync_customer_play_type_stats_for_changed_games(session, old_play_type_snapshot)
@@ -20404,12 +20822,14 @@ async def update_game(
     if not user:
         return RedirectResponse(url="/login", status_code=303)
 
+    _begin_immediate_write(session)
     game = session.get(GameRecord, game_id)
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
 
     old_play_type_snapshot = _game_snapshot_for_play_type_stats(game)
     old_recommendation_time_snapshot = _game_recommendation_time_snapshot(session, game)
+    old_balance_notes = _game_participant_balance_snapshot(game)
     old_noted_players_snapshot = get_game_noted_players_snapshot(session, game)
 
     # 1. 门店合法性校验
@@ -20440,7 +20860,11 @@ async def update_game(
             status_code=303
         )
 
-    ok, msg = _check_brand_blacklist_for_slots(session, slots)
+    same_table = _same_game_details_for_note_edit(
+        game, store_name, start_time_full, room_name,
+        stakes_custom if stakes_select == "其他" else stakes_select, game_type,
+    )
+    ok, msg = _check_brand_blacklist_for_slots(session, slots, existing_game=game if same_table else None)
     if not ok:
         redirect_url = _build_formed_redirect_url(
             store=store_name,
@@ -20551,6 +20975,14 @@ async def update_game(
 
     game.updated_at = datetime.now()
     game.updated_by = user.display_name
+
+    try:
+        _sync_participant_note_balances(session, game, old_balance_notes, operator_name=user.display_name)
+    except ValueError as exc:
+        session.rollback()
+        return RedirectResponse(
+            url="/formed-games?" + urlencode({"store": store_name, "error": str(exc)}), status_code=303,
+        )
 
     session.add(game)
     session.flush()
@@ -20825,14 +21257,27 @@ async def adjust_store_balance(
             status_code=409,
         )
 
-    if account == STORE_BALANCE_ACCOUNT_WECHAT:
-        store_obj.wechat_balance = _round_money(amount)
-    else:
-        store_obj.alipay_balance = _round_money(amount)
-    store_obj.balance_version = current_version + 1
-    store_obj.balance_updated_at = datetime.now()
-    store_obj.balance_updated_by = operator_name
-    session.add(store_obj)
+    current_amount = _round_money(
+        store_obj.wechat_balance
+        if account == STORE_BALANCE_ACCOUNT_WECHAT
+        else store_obj.alipay_balance
+    )
+    delta = _round_money(amount - current_amount)
+    account_label = "微信" if account == STORE_BALANCE_ACCOUNT_WECHAT else "支付宝"
+    _apply_store_balance_delta(
+        session,
+        store_name,
+        wechat_delta=delta if account == STORE_BALANCE_ACCOUNT_WECHAT else 0.0,
+        alipay_delta=delta if account == STORE_BALANCE_ACCOUNT_ALIPAY else 0.0,
+        operator_name=operator_name,
+        source_type="manual_adjustment",
+        direction="adjustment",
+        item_type="余额调整",
+        operation_content=(
+            f"管理员调整{account_label}余额："
+            f"¥{current_amount:.2f} → ¥{_round_money(amount):.2f}"
+        ),
+    )
     session.commit()
     session.refresh(store_obj)
 
@@ -20842,6 +21287,175 @@ async def adjust_store_balance(
         "ok": True,
         "message": f"当前余额已调整为 ¥{_round_money(amount):.2f}{warning}",
         "store_balance": payload,
+    })
+
+
+@app.post("/formed-games/store-balance/entry")
+async def add_store_balance_entry(
+        store_name: str = Form(...),
+        direction: str = Form(...),
+        account: str = Form(...),
+        item_type: str = Form(...),
+        amount: float = Form(...),
+        remark: str = Form(""),
+        session: Session = Depends(get_session),
+        user: Optional[User] = Depends(get_current_user),
+):
+    if not user:
+        return JSONResponse({"ok": False, "message": "请先登录"}, status_code=401)
+
+    direction = _normalize_text(direction).lower()
+    account = _normalize_balance_account(account)
+    item_type = _normalize_text(item_type)
+    if direction not in STORE_BALANCE_ENTRY_ITEMS:
+        return JSONResponse({"ok": False, "message": "收支类型无效"}, status_code=400)
+    if account not in STORE_BALANCE_ACCOUNTS:
+        return JSONResponse({"ok": False, "message": "请选择微信或支付宝账户"}, status_code=400)
+    if item_type not in STORE_BALANCE_ENTRY_ITEMS[direction]:
+        return JSONResponse({"ok": False, "message": "具体事项无效"}, status_code=400)
+    if not math.isfinite(amount) or amount <= 0:
+        return JSONResponse({"ok": False, "message": "金额必须大于0"}, status_code=400)
+
+    operator_name = user.display_name
+    _begin_immediate_write(session)
+    store_obj = get_store_by_name(session, store_name)
+    if not store_obj or not store_obj.is_active:
+        session.rollback()
+        return JSONResponse({"ok": False, "message": "门店不存在或已停用"}, status_code=404)
+
+    signed_amount = _round_money(amount if direction == "income" else -amount)
+    direction_label = "收入" if direction == "income" else "支出"
+    account_label = "微信" if account == STORE_BALANCE_ACCOUNT_WECHAT else "支付宝"
+    record = _apply_store_balance_delta(
+        session,
+        store_name,
+        wechat_delta=signed_amount if account == STORE_BALANCE_ACCOUNT_WECHAT else 0.0,
+        alipay_delta=signed_amount if account == STORE_BALANCE_ACCOUNT_ALIPAY else 0.0,
+        operator_name=operator_name,
+        source_type="manual_entry",
+        direction=direction,
+        item_type=item_type,
+        operation_content=(
+            f"门店{direction_label}登记：{item_type}，"
+            f"{account_label}{direction_label} ¥{_round_money(amount):.2f}"
+        ),
+        remark=remark,
+    )
+    session.commit()
+    session.refresh(store_obj)
+    if record:
+        session.refresh(record)
+    return JSONResponse({
+        "ok": True,
+        "message": f"{direction_label}登记成功",
+        "store_balance": _store_balance_payload(store_obj),
+        "record": _store_balance_change_payload(
+            record,
+            can_reverse=bool(user.role == "admin"),
+        ) if record else None,
+    })
+
+
+@app.get("/api/store-balance/records")
+async def get_store_balance_records(
+        store: str,
+        offset: int = 0,
+        limit: int = 50,
+        session: Session = Depends(get_session),
+        user: Optional[User] = Depends(get_current_user),
+):
+    if not user:
+        return JSONResponse({"ok": False, "message": "请先登录"}, status_code=401)
+    store_obj = get_store_by_name(session, store)
+    if not store_obj:
+        return JSONResponse({"ok": False, "message": "门店不存在"}, status_code=404)
+
+    offset = max(int(offset or 0), 0)
+    limit = min(max(int(limit or 50), 10), 100)
+    rows = session.exec(
+        select(StoreBalanceChangeRecord).where(
+            StoreBalanceChangeRecord.store_name == store
+        ).order_by(
+            StoreBalanceChangeRecord.operated_at.desc(),
+            StoreBalanceChangeRecord.id.desc(),
+        ).offset(offset).limit(limit + 1)
+    ).all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    is_admin = user.role == "admin"
+    return JSONResponse({
+        "ok": True,
+        "records": [
+            _store_balance_change_payload(
+                row,
+                can_reverse=(
+                    is_admin
+                    and row.source_type == "manual_entry"
+                    and not row.is_reversed
+                ),
+            )
+            for row in rows
+        ],
+        "has_more": has_more,
+        "next_offset": offset + len(rows),
+    })
+
+
+@app.post("/formed-games/store-balance/records/{record_id}/reverse")
+async def reverse_store_balance_entry(
+        record_id: int,
+        session: Session = Depends(get_session),
+        user: Optional[User] = Depends(get_current_user),
+):
+    if not user:
+        return JSONResponse({"ok": False, "message": "请先登录"}, status_code=401)
+    if user.role != "admin":
+        return JSONResponse({"ok": False, "message": "只有管理员可以撤销登记"}, status_code=403)
+
+    operator_name = user.display_name
+    _begin_immediate_write(session)
+    original = session.get(StoreBalanceChangeRecord, record_id)
+    if not original:
+        session.rollback()
+        return JSONResponse({"ok": False, "message": "余额流水不存在"}, status_code=404)
+    if original.source_type != "manual_entry":
+        session.rollback()
+        return JSONResponse({"ok": False, "message": "自动业务流水不能在这里撤销"}, status_code=400)
+    if original.is_reversed:
+        session.rollback()
+        return JSONResponse({"ok": False, "message": "该登记已经撤销"}, status_code=409)
+
+    reversal = _apply_store_balance_delta(
+        session,
+        original.store_name,
+        wechat_delta=-_round_money(original.wechat_delta),
+        alipay_delta=-_round_money(original.alipay_delta),
+        operator_name=operator_name,
+        source_type="manual_entry_reversal",
+        source_id=original.id,
+        original_record_id=original.id,
+        item_type=original.item_type,
+        operation_content=f"撤销流水 #{original.id}：{original.operation_content}",
+        remark=f"管理员撤销原余额登记 #{original.id}",
+    )
+    now = datetime.now()
+    original.is_reversed = True
+    original.reversed_at = now
+    original.reversed_by = operator_name
+    original.reversal_record_id = reversal.id if reversal else None
+    session.add(original)
+    session.commit()
+
+    store_obj = get_store_by_name(session, original.store_name)
+    session.refresh(original)
+    if reversal:
+        session.refresh(reversal)
+    return JSONResponse({
+        "ok": True,
+        "message": "登记已撤销，余额已自动冲回",
+        "store_balance": _store_balance_payload(store_obj),
+        "record": _store_balance_change_payload(original, can_reverse=False),
+        "reversal_record": _store_balance_change_payload(reversal) if reversal else None,
     })
 
 
@@ -21308,6 +21922,8 @@ async def add_self_arrival_game(
 ):
     if not user:
         return RedirectResponse(url="/login", status_code=303)
+
+    _begin_immediate_write(session)
 
     store_obj = get_store_by_name(session, store_name)
     if not store_obj:
@@ -22153,6 +22769,7 @@ async def delete_self_arrival_game(
         operator_name=operator_name,
         force_inactive=True,
     )
+    session.execute(delete(GameParticipantNoteBalance).where(GameParticipantNoteBalance.game_id == game.id))
     session.delete(game)
     _sync_self_arrival_customers_for_store(session, store)
     session.commit()
@@ -22172,6 +22789,7 @@ async def delete_self_arrival_game(
 
 @app.post("/formed-games/overflow/add")
 async def add_overflow_game(
+        request: Request,
         store_name: str = Form(...),
         start_time_full: str = Form(""),
         order_start_time_full: str = Form(""),
@@ -22195,7 +22813,6 @@ async def add_overflow_game(
         player_3_note: str = Form(""), player_4_note: str = Form(""),
 
         tags: str = Form(""),
-        table_note: str = Form(""),
         room_fee: float = Form(0.0),
 
         pay_status: str = Form("all"),
@@ -22383,7 +23000,7 @@ async def add_overflow_game(
         player_4_note=_normalize_text(player_4_note) or None,
 
         tags=final_tags,
-        table_note=_normalize_text(table_note) or None,
+        table_note=None,
 
         payment_method=OVERFLOW_PAYMENT_METHOD,
         room_fee=final_room_fee,
@@ -22408,6 +23025,15 @@ async def add_overflow_game(
         new_game,
         operator_name=operator_name,
     )
+
+    try:
+        _sync_participant_note_balances(session, new_game, {}, operator_name=operator_name)
+    except ValueError as exc:
+        session.rollback()
+        return _ajax_or_redirect_error(
+            request, message=str(exc),
+            redirect_url=_build_formed_redirect_url(store=store_name, source_filter=FORMED_SOURCE_OVERFLOW, error=str(exc)),
+        )
 
     # 溢出单参与人备注也联动待办
     sync_formed_game_note_to_handover(
@@ -22563,6 +23189,7 @@ async def update_overflow_game(
             status_code=303
         )
 
+    old_balance_notes = _game_participant_balance_snapshot(game)
     old_noted_players_snapshot = get_game_noted_players_snapshot_from_raw(
         session,
         [
@@ -22662,7 +23289,11 @@ async def update_overflow_game(
             status_code=303
         )
 
-    ok, msg = _check_brand_blacklist_for_slots(session, slots)
+    same_table = _same_game_details_for_note_edit(
+        game, store_name, start_time_full, room_name,
+        stakes_custom if stakes_select == "其他" else stakes_select, game_type, order_start_time_full,
+    )
+    ok, msg = _check_brand_blacklist_for_slots(session, slots, existing_game=game if same_table else None)
     if not ok:
         return RedirectResponse(
             url=_build_formed_redirect_url(
@@ -22753,6 +23384,14 @@ async def update_overflow_game(
         game,
         operator_name=operator_name,
     )
+    try:
+        _sync_participant_note_balances(session, game, old_balance_notes, operator_name=operator_name)
+    except ValueError as exc:
+        session.rollback()
+        return _ajax_or_redirect_error(
+            request, message=str(exc),
+            redirect_url=_build_formed_redirect_url(store=store_name, source_filter=FORMED_SOURCE_OVERFLOW, error=str(exc)),
+        )
 
     sync_formed_game_note_to_handover(
         session=session,
@@ -22872,6 +23511,7 @@ async def delete_overflow_game(
         operator_name=operator_name,
         force_inactive=True,
     )
+    session.execute(delete(GameParticipantNoteBalance).where(GameParticipantNoteBalance.game_id == game.id))
     session.delete(game)
     session.flush()
     sync_customer_play_type_stats_for_changed_games(session, old_play_type_snapshot)
@@ -23369,6 +24009,7 @@ async def update_formed_game(
             )
         )
 
+    old_balance_notes = _game_participant_balance_snapshot(game)
     old_noted_players_snapshot = get_game_noted_players_snapshot_from_raw(
         session,
         [
@@ -23508,7 +24149,11 @@ async def update_formed_game(
             }
         )
 
-    ok, msg = _check_brand_blacklist_for_slots(session, slots)
+    same_table = _same_game_details_for_note_edit(
+        game, store_name, start_time_full, room_name,
+        stakes_custom if stakes_select == "其他" else stakes_select, game_type, order_start_time_full,
+    )
+    ok, msg = _check_brand_blacklist_for_slots(session, slots, existing_game=game if same_table else None)
     if not ok:
         return _ajax_or_redirect_error(
             request,
@@ -23677,6 +24322,14 @@ async def update_formed_game(
         game,
         operator_name=operator_name,
     )
+    try:
+        _sync_participant_note_balances(session, game, old_balance_notes, operator_name=operator_name)
+    except ValueError as exc:
+        session.rollback()
+        return _ajax_or_redirect_error(
+            request, message=str(exc),
+            redirect_url=_build_formed_redirect_url(store=store_name, source_filter=FORMED_SOURCE_NORMAL, error=str(exc)),
+        )
 
     _ensure_game_players_in_store_customer_pool(
         session=session,
@@ -24346,6 +24999,12 @@ def _customer_complaint_payload(record: CustomerComplaintRecord) -> dict:
         "complainant_customer_id": record.complainant_customer_id,
         "complainant_nickname": record.complainant_nickname or "",
         "complainant_wechat_id": record.complainant_wechat_id or "",
+        "complaint_kind": record.complaint_kind,
+        "complainant_user_id": record.complainant_user_id,
+        "related_customer_id": record.related_customer_id,
+        "related_nickname": record.related_nickname,
+        "related_wechat_id": record.related_wechat_id,
+        "automatic": bool(record.source_event_key),
         "complaint_content": record.complaint_content or "",
         "complaint_date": record.complaint_date.strftime("%Y-%m-%d") if record.complaint_date else "",
         "created_at": record.created_at.strftime("%Y-%m-%d %H:%M") if record.created_at else "",
@@ -24390,6 +25049,11 @@ async def read_customers(
     if not user:
         return RedirectResponse(url="/login", status_code=303)
 
+    if tab == "customer_complaints":
+        _begin_immediate_write(session)
+        complaint_rules.process_due_debts(session)
+        session.commit()
+
     # 1. 门店列表
     store_objs = get_store_list(session)
     store_list = [s.name for s in store_objs if s.is_active]
@@ -24421,6 +25085,7 @@ async def read_customers(
         "error": error,
         "duplicate_nickname": duplicate_nickname,
         "source_ports": PUBLIC_TRAFFIC_SOURCE_PORTS,
+        "complaint_rules": complaint_rules.COMPLAINT_RULES,
         "deposit_exempt_wechat_keys": sorted(_deposit_exempt_wechat_keys(session)),
     }
 
@@ -24523,7 +25188,7 @@ async def read_customers(
     if tab == "customer_complaints":
         complaint_records = session.exec(
             select(CustomerComplaintRecord).where(
-                CustomerComplaintRecord.store_name == store
+                CustomerComplaintRecord.voided_at == None
             ).order_by(
                 CustomerComplaintRecord.complaint_date.desc(),
                 CustomerComplaintRecord.created_at.desc(),
@@ -24534,6 +25199,9 @@ async def read_customers(
             _customer_complaint_payload(record)
             for record in complaint_records[list_offset:list_offset + list_limit]
         ]
+
+        for item, record in zip(complaint_list, complaint_records[list_offset:list_offset + list_limit]):
+            item["can_edit"] = _complaint_edit_allowed(session,user,record)
 
         return templates.TemplateResponse("customers.html", {
             **common_context,
@@ -25710,6 +26378,8 @@ def _merge_customer_into_customer(
             record.customer_id = target.id
             session.add(record)
 
+    complaint_rules.merge_customer_identity(session, source.id, target.id)
+
     _sync_case_variant_wechat_texts(session, alias_keys, canonical_wechat)
     _merge_same_identity_contact_followups(session, alias_keys, canonical_wechat)
     _merge_same_identity_play_type_stats(session, alias_keys, canonical_wechat)
@@ -25865,6 +26535,113 @@ async def save_store_customer_followup(
     )
 
 
+def _save_complaint_record(session, user, values, record=None):
+    store = _normalize_text(values["store"]) or (record.store_name if record else "")
+    if store not in get_active_store_name_list(session):
+        raise ValueError("门店不存在或已停用")
+    kind = _normalize_text(values["complaint_kind"])
+    rule = complaint_rules.RULE_BY_KEY.get(kind)
+    if not rule:
+        raise ValueError("请选择投诉内容")
+    if rule.get("automatic"):
+        raise ValueError("该投诉由欠款计时自动生成，不能手工登记或修改")
+    customer_id = str(values["complained_customer_id"] or "")
+    customer = session.get(Customer, int(customer_id)) if customer_id.isdigit() else None
+    if not customer:
+        customer = session.exec(select(Customer).where(Customer.wechat_id == _normalize_text(values["complained_wechat_id"]))).first()
+    if not customer or customer.is_deleted:
+        raise ValueError("请从全品牌顾客资料中选择被投诉人")
+    related = None
+    if kind == "couple":
+        related_id = str(values["related_customer_id"] or "")
+        related = session.get(Customer,int(related_id)) if related_id.isdigit() else None
+        if not related or related.is_deleted or related.id == customer.id:
+            raise ValueError("请选择另一位顾客作为关联人")
+    manager_id = str(values["complainant_user_id"] or "")
+    manager = session.get(User,int(manager_id)) if manager_id.isdigit() else None
+    if manager_id and (not manager or not manager.is_active):
+        raise ValueError("所选店长账号不存在或已停用")
+    complainant_customer = None
+    if manager:
+        complainant_name, complainant_wx = manager.display_name, ""
+    else:
+        complainant_name = _normalize_text(values["complainant_nickname"])
+        complainant_wx = _normalize_text(values["complainant_wechat_id"])
+        if not complainant_name or not complainant_wx:
+            raise ValueError("请选择投诉顾客或店长；顾客投诉人需填写昵称和微信号")
+        ok,message = _validate_wechat_id_value(complainant_wx,field_label="投诉人微信号")
+        if not ok:
+            raise ValueError(message)
+        complainant_customer = session.exec(select(Customer).where(Customer.wechat_id==complainant_wx)).first()
+        if complainant_customer:
+            complainant_name = complainant_customer.nickname
+    now = datetime.now()
+    try:
+        event_date = date.fromisoformat(values["complaint_date"]) if values["complaint_date"] else now.date()
+    except ValueError:
+        raise ValueError("投诉日期格式不正确")
+    if event_date > now.date():
+        raise ValueError("投诉日期不能晚于今天")
+    content = _normalize_text(values["complaint_content"]) if kind=="custom" else rule["label"]
+    if not content:
+        raise ValueError("请填写自定义投诉内容")
+    old_signature = None
+    if record:
+        old_signature = (record.complaint_kind,record.complained_wechat_id,record.related_wechat_id,record.complaint_date)
+        if record.source_event_key:
+            raise ValueError("系统自动投诉不能手工改写；如需纠错，请由管理员删除记录并单独处理限制")
+    else:
+        record = CustomerComplaintRecord(store_name=store,complained_nickname=customer.nickname,
+            complained_wechat_id=customer.wechat_id,complainant_nickname=complainant_name,
+            complainant_wechat_id=complainant_wx,complaint_content=content,created_by=user.display_name)
+    new_signature = (kind,customer.wechat_id,related.wechat_id if related else "",event_date)
+    record.occurred_at = (record.occurred_at if record.occurred_at and record.complaint_date==event_date
+                          else datetime.combine(event_date,now.time()))
+    if old_signature and new_signature != old_signature:
+        record.revision += 1
+    record.store_name=store
+    record.complaint_kind=kind
+    record.complaint_content=content
+    record.complaint_date=event_date
+    record.complained_customer_id=customer.id
+    record.complained_nickname=customer.nickname
+    record.complained_wechat_id=customer.wechat_id
+    record.complainant_user_id=manager.id if manager else None
+    record.complainant_customer_id=complainant_customer.id if complainant_customer else None
+    record.complainant_nickname=complainant_name
+    record.complainant_wechat_id=complainant_wx
+    record.related_customer_id=related.id if related else None
+    record.related_nickname=related.nickname if related else ""
+    record.related_wechat_id=related.wechat_id if related else ""
+    session.add(record)
+    session.flush()
+    if old_signature != new_signature:
+        complaint_rules.apply_complaint_rule(session,record,now)
+    return record
+
+
+def _complaint_edit_allowed(session, user, record):
+    return user.role == "admin" or not complaint_rules.complaint_is_protected(session,record)
+
+
+@app.get("/api/complaint-person-search")
+async def search_complaint_people(keyword: str = "", include_managers: bool = False,
+                                 session: Session = Depends(get_session), user: Optional[User] = Depends(get_current_user)):
+    if not user:
+        raise HTTPException(status_code=401,detail="请先登录")
+    keyword=keyword.strip()
+    if not keyword:
+        return []
+    customers=session.exec(select(Customer).where(Customer.is_deleted==False,
+        or_(Customer.nickname.contains(keyword),Customer.wechat_id.contains(keyword))).order_by(Customer.nickname,Customer.id).limit(12)).all()
+    result=[{"id":c.id,"nickname":c.nickname,"wechat_id":c.wechat_id,"kind":"customer"} for c in customers]
+    if include_managers:
+        managers=session.exec(select(User).where(User.is_active==True,
+            or_(User.display_name.contains(keyword),User.username.contains(keyword))).order_by(User.display_name,User.id).limit(8)).all()
+        result=[{"id":u.id,"nickname":u.display_name,"wechat_id":"","kind":"manager"} for u in managers]+result
+    return result
+
+
 @app.post("/customer-complaints/add")
 async def add_customer_complaint_record(
         store: str = Form(""),
@@ -25873,102 +26650,25 @@ async def add_customer_complaint_record(
         complained_wechat_id: str = Form(""),
         complainant_nickname: str = Form(""),
         complainant_wechat_id: str = Form(""),
+        complainant_user_id: str = Form(""),
+        related_customer_id: str = Form(""),
+        complaint_kind: str = Form(""),
         complaint_content: str = Form(""),
         complaint_date: str = Form(""),
         session: Session = Depends(get_session),
-        user: Optional[User] = Depends(get_current_user)
+        user: Optional[User] = Depends(get_current_user),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
-
-    store = _normalize_text(store)
-    if store not in get_active_store_name_list(session):
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="门店不存在或已停用"),
-            status_code=303
-        )
-
-    complained_nickname = _normalize_text(complained_nickname)
-    complained_wechat_id = _normalize_text(complained_wechat_id)
-    complainant_nickname = _normalize_text(complainant_nickname)
-    complainant_wechat_id = _normalize_text(complainant_wechat_id)
-    complaint_content = _normalize_text(complaint_content)
-
-    if not complained_nickname and not complained_wechat_id:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="请填写被投诉人的微信昵称或微信号"),
-            status_code=303
-        )
-    if not complainant_nickname and not complainant_wechat_id:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="请填写投诉人的微信昵称或微信号"),
-            status_code=303
-        )
-    if not complaint_content:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="请填写投诉内容"),
-            status_code=303
-        )
-
+        return RedirectResponse(url="/login",status_code=303)
+    _begin_immediate_write(session)
+    record=None
     try:
-        parsed_complaint_date = (
-            datetime.strptime(complaint_date, "%Y-%m-%d").date()
-            if _normalize_text(complaint_date)
-            else date.today()
-        )
-    except Exception:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="投诉日期格式不正确"),
-            status_code=303
-        )
-
-    complained_customer_id_int = None
-    if _normalize_text(complained_customer_id).isdigit():
-        complained_customer_id_int = int(_normalize_text(complained_customer_id))
-
-    complained_customer = _get_customer_in_store_by_id(session, complained_customer_id_int, store)
-    if not complained_customer:
-        complained_customer = _get_customer_in_store_by_wechat(session, complained_wechat_id, store)
-    if complained_customer:
-        complained_nickname = complained_customer.nickname or complained_nickname
-        complained_wechat_id = complained_customer.wechat_id or complained_wechat_id
-
-    complainant_customer = _get_customer_in_store_by_wechat(session, complainant_wechat_id, store)
-    if complainant_customer:
-        complainant_nickname = complainant_customer.nickname or complainant_nickname
-        complainant_wechat_id = complainant_customer.wechat_id or complainant_wechat_id
-
-    for field_label, wechat_value in (
-        ("被投诉人微信号", complained_wechat_id),
-        ("投诉人微信号", complainant_wechat_id),
-    ):
-        wechat_ok, wechat_msg = _validate_wechat_id_value(wechat_value, field_label=field_label)
-        if not wechat_ok:
-            return RedirectResponse(
-                url=_build_customer_complaints_url(store, error=wechat_msg),
-                status_code=303,
-            )
-
-    record = CustomerComplaintRecord(
-        store_name=store,
-        complained_customer_id=complained_customer.id if complained_customer else None,
-        complained_nickname=complained_nickname or "-",
-        complained_wechat_id=complained_wechat_id or "-",
-        complainant_customer_id=complainant_customer.id if complainant_customer else None,
-        complainant_nickname=complainant_nickname or "-",
-        complainant_wechat_id=complainant_wechat_id or "-",
-        complaint_content=complaint_content,
-        complaint_date=parsed_complaint_date,
-        created_at=datetime.now(),
-        created_by=user.display_name
-    )
-    session.add(record)
-    session.commit()
-
-    return RedirectResponse(
-        url=_build_customer_complaints_url(store, success="投诉记录已新增"),
-        status_code=303
-    )
+        _save_complaint_record(session,user,locals(),record)
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        return RedirectResponse(url=_build_customer_complaints_url(store,error=str(exc)),status_code=303)
+    return RedirectResponse(url=_build_customer_complaints_url(store,success="投诉记录已保存；全品牌累计判定已更新"),status_code=303)
 
 
 @app.post("/customer-complaints/{record_id}/update")
@@ -25980,136 +26680,48 @@ async def update_customer_complaint_record(
         complained_wechat_id: str = Form(""),
         complainant_nickname: str = Form(""),
         complainant_wechat_id: str = Form(""),
+        complainant_user_id: str = Form(""),
+        related_customer_id: str = Form(""),
+        complaint_kind: str = Form(""),
         complaint_content: str = Form(""),
         complaint_date: str = Form(""),
         session: Session = Depends(get_session),
-        user: Optional[User] = Depends(get_current_user)
+        user: Optional[User] = Depends(get_current_user),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
-
-    record = session.get(CustomerComplaintRecord, record_id)
-    if not record:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="投诉记录不存在"),
-            status_code=303
-        )
-
-    store = _normalize_text(store) or record.store_name
-    if store not in get_active_store_name_list(session):
-        return RedirectResponse(
-            url=_build_customer_complaints_url(record.store_name, error="门店不存在或已停用"),
-            status_code=303
-        )
-
-    complained_nickname = _normalize_text(complained_nickname)
-    complained_wechat_id = _normalize_text(complained_wechat_id)
-    complainant_nickname = _normalize_text(complainant_nickname)
-    complainant_wechat_id = _normalize_text(complainant_wechat_id)
-    complaint_content = _normalize_text(complaint_content)
-
-    if not complained_nickname and not complained_wechat_id:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="请填写被投诉人的微信昵称或微信号"),
-            status_code=303
-        )
-    if not complainant_nickname and not complainant_wechat_id:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="请填写投诉人的微信昵称或微信号"),
-            status_code=303
-        )
-    if not complaint_content:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="请填写投诉内容"),
-            status_code=303
-        )
-
+        return RedirectResponse(url="/login",status_code=303)
+    _begin_immediate_write(session)
+    record=session.get(CustomerComplaintRecord,record_id)
+    if not record or record.voided_at:
+        raise HTTPException(status_code=404,detail="投诉记录不存在")
+    if not _complaint_edit_allowed(session,user,record):
+        raise HTTPException(status_code=403,detail="已用于限制判定的投诉仅管理员可修改，修改不会自动解封")
     try:
-        parsed_complaint_date = (
-            datetime.strptime(complaint_date, "%Y-%m-%d").date()
-            if _normalize_text(complaint_date)
-            else date.today()
-        )
-    except Exception:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(store, error="投诉日期格式不正确"),
-            status_code=303
-        )
-
-    complained_customer_id_int = None
-    if _normalize_text(complained_customer_id).isdigit():
-        complained_customer_id_int = int(_normalize_text(complained_customer_id))
-
-    complained_customer = _get_customer_in_store_by_id(session, complained_customer_id_int, store)
-    if not complained_customer:
-        complained_customer = _get_customer_in_store_by_wechat(session, complained_wechat_id, store)
-    if complained_customer:
-        complained_nickname = complained_customer.nickname or complained_nickname
-        complained_wechat_id = complained_customer.wechat_id or complained_wechat_id
-
-    complainant_customer = _get_customer_in_store_by_wechat(session, complainant_wechat_id, store)
-    if complainant_customer:
-        complainant_nickname = complainant_customer.nickname or complainant_nickname
-        complainant_wechat_id = complainant_customer.wechat_id or complainant_wechat_id
-
-    for field_label, wechat_value, old_wechat_value in (
-        ("被投诉人微信号", complained_wechat_id, record.complained_wechat_id),
-        ("投诉人微信号", complainant_wechat_id, record.complainant_wechat_id),
-    ):
-        wechat_ok, wechat_msg = _validate_wechat_id_value(
-            wechat_value,
-            old_value=old_wechat_value,
-            allow_unchanged_legacy=True,
-            field_label=field_label,
-        )
-        if not wechat_ok:
-            return RedirectResponse(
-                url=_build_customer_complaints_url(store, error=wechat_msg),
-                status_code=303,
-            )
-
-    record.store_name = store
-    record.complained_customer_id = complained_customer.id if complained_customer else None
-    record.complained_nickname = complained_nickname or "-"
-    record.complained_wechat_id = complained_wechat_id or "-"
-    record.complainant_customer_id = complainant_customer.id if complainant_customer else None
-    record.complainant_nickname = complainant_nickname or "-"
-    record.complainant_wechat_id = complainant_wechat_id or "-"
-    record.complaint_content = complaint_content
-    record.complaint_date = parsed_complaint_date
-    session.add(record)
-    session.commit()
-
-    return RedirectResponse(
-        url=_build_customer_complaints_url(store, success="投诉记录已更新"),
-        status_code=303
-    )
+        _save_complaint_record(session,user,locals(),record)
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        return RedirectResponse(url=_build_customer_complaints_url(store,error=str(exc)),status_code=303)
+    return RedirectResponse(url=_build_customer_complaints_url(store,success="投诉记录已保存；全品牌累计判定已更新"),status_code=303)
 
 
 @app.post("/customer-complaints/{record_id}/delete")
-async def delete_customer_complaint_record(
-        record_id: int,
-        store: str = Form(""),
-        session: Session = Depends(get_session),
-        user: Optional[User] = Depends(get_current_user)
-):
+async def delete_customer_complaint_record(record_id: int, store: str=Form(""),
+        session: Session=Depends(get_session), user: Optional[User]=Depends(get_current_user)):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
-
-    record = session.get(CustomerComplaintRecord, record_id)
-    target_store = _normalize_text(store) or (record.store_name if record else "")
+        return RedirectResponse(url="/login",status_code=303)
+    _begin_immediate_write(session)
+    record=session.get(CustomerComplaintRecord,record_id)
     if not record:
-        return RedirectResponse(
-            url=_build_customer_complaints_url(target_store, error="投诉记录不存在"),
-            status_code=303
-        )
-
-    session.delete(record)
+        raise HTTPException(status_code=404,detail="投诉记录不存在")
+    if not _complaint_edit_allowed(session,user,record):
+        raise HTTPException(status_code=403,detail="已用于限制判定的投诉仅管理员可删除，不能通过删除投诉提前解封")
+    record.voided_at=datetime.now()
+    record.voided_by=user.display_name
+    session.add(record)
     session.commit()
-    return RedirectResponse(
-        url=_build_customer_complaints_url(target_store, success="投诉记录已删除"),
-        status_code=303
-    )
+    return RedirectResponse(url=_build_customer_complaints_url(store or record.store_name,
+        success="投诉记录已删除；已产生的限制及处罚历史保留，提前解封需管理员单独操作"),status_code=303)
 
 
 @app.post("/public-traffic-leads/add")
@@ -26955,15 +27567,17 @@ async def get_customer_details(
         })
 
     complaint_wechat = _normalize_text(cust.wechat_id)
-    complained_filters = [CustomerComplaintRecord.complained_customer_id == cust.id]
+    complained_filters = [CustomerComplaintRecord.complained_customer_id == cust.id,
+                          CustomerComplaintRecord.related_customer_id == cust.id]
     complainant_filters = [CustomerComplaintRecord.complainant_customer_id == cust.id]
     if complaint_wechat:
-        complained_filters.append(CustomerComplaintRecord.complained_wechat_id == complaint_wechat)
+        complained_filters.extend([CustomerComplaintRecord.complained_wechat_id == complaint_wechat,
+                                  CustomerComplaintRecord.related_wechat_id == complaint_wechat])
         complainant_filters.append(CustomerComplaintRecord.complainant_wechat_id == complaint_wechat)
 
     complained_records = session.exec(
         select(CustomerComplaintRecord).where(
-            or_(*complained_filters)
+            CustomerComplaintRecord.voided_at == None, or_(*complained_filters)
         ).order_by(
             CustomerComplaintRecord.complaint_date.desc(),
             CustomerComplaintRecord.created_at.desc(),
@@ -26972,7 +27586,7 @@ async def get_customer_details(
     ).all()
     complainant_records = session.exec(
         select(CustomerComplaintRecord).where(
-            or_(*complainant_filters)
+            CustomerComplaintRecord.voided_at == None, or_(*complainant_filters)
         ).order_by(
             CustomerComplaintRecord.complaint_date.desc(),
             CustomerComplaintRecord.created_at.desc(),
@@ -27557,6 +28171,9 @@ async def check_brand_blacklist(
     if not user:
         raise HTTPException(status_code=401, detail="请先登录")
 
+    _begin_immediate_write(session)
+    complaint_rules.process_due_debts(session)
+    session.commit()
     conflicts = []
 
     for p in (payload.players or []):
@@ -27578,6 +28195,8 @@ async def check_brand_blacklist(
             "reason": entry.reason or "未填写原因"
         })
 
+    slots=[{"idx":p.index,"name":p.nickname,"wechat":p.wechat_id} for p in payload.players]
+    conflicts.extend(complaint_rules.restriction_conflicts(session,slots))
     conflicts.sort(key=lambda x: x["index"])
     return JSONResponse({"conflicts": conflicts})
 
@@ -27595,6 +28214,9 @@ async def brand_blacklist_page(
 ):
     if not user:
         return RedirectResponse(url="/login", status_code=303)
+    _begin_immediate_write(session)
+    complaint_rules.process_due_debts(session)
+    session.commit()
     list_offset = max(0, int(list_offset or 0))
     list_limit = min(max(1, int(list_limit or LIST_PAGE_SIZE)), 1000)
 
@@ -27620,6 +28242,21 @@ async def brand_blacklist_page(
             BrandBlacklistEntry.id.desc()
         )
     ).all()
+    combined = [{"id":r.id,"automatic":False,"nickname":r.nickname,"wechat_id":r.wechat_id,
+                 "reason":r.reason,"is_active":r.is_active,"created_at":r.created_at,
+                 "updated_at":r.updated_at,"created_by_name":r.created_by_name,
+                 "updated_by_name":r.updated_by_name,"remaining":"永久限制（仅管理员可解除）" if r.is_active else "已撤销"}
+                for r in records]
+    for restriction in session.exec(select(CustomerRestriction)).all():
+        item=complaint_rules.restriction_payload(restriction)
+        if kw and not any(kw in str(item.get(k,"")) for k in ("nickname","wechat_id","reason","related_nickname","related_wechat_id")):
+            continue
+        if status_filter=="active" and not item["is_active"]:
+            continue
+        if status_filter=="revoked" and item["is_active"]:
+            continue
+        combined.append(item)
+    records=sorted(combined,key=lambda r:(r["is_active"],r["updated_at"],str(r["id"])),reverse=True)
     total_record_count = len(records)
     page_records = records[list_offset:list_offset + list_limit]
 
@@ -27637,6 +28274,20 @@ async def brand_blacklist_page(
         "loaded_record_count": list_offset + len(page_records),
         "has_more_records": (list_offset + len(page_records)) < total_record_count,
     })
+
+
+@app.post("/brand-blacklist/restrictions/{restriction_id}/release")
+async def release_complaint_restriction(restriction_id: int, session: Session=Depends(get_session),
+                                      user: Optional[User]=Depends(get_current_user)):
+    if not user or user.role!="admin":
+        raise HTTPException(status_code=403,detail="仅管理员可提前人工解封")
+    _begin_immediate_write(session)
+    try:
+        complaint_rules.release_restriction(session,restriction_id,user)
+    except ValueError as exc:
+        raise HTTPException(status_code=404,detail=str(exc))
+    session.commit()
+    return RedirectResponse(url="/brand-blacklist?"+urlencode({"success":"该项限制已解除，历史保留；其他仍生效的限制不受影响"}),status_code=303)
 
 
 @app.post("/brand-blacklist/add")
