@@ -9484,6 +9484,8 @@ def get_brand_store_dashboard_stats(
         if _normalize_text(g.record_source) == FORMED_SOURCE_SELF_ARRIVAL
     ])
     private_order_count = order_count - self_arrival_order_count
+    # 日均按所选区间的全部自然日计算，含首尾日期和零订单日。
+    order_day_count = max((end_date - start_date).days + 1, 1)
 
     # 门店维度按玩法和大小统计常规单、溢出单，排除自主到店。
     game_type_count_map = {}
@@ -9644,6 +9646,10 @@ def get_brand_store_dashboard_stats(
             "count": order_count,
             "private": private_order_count,
             "self_arrival": self_arrival_order_count,
+            "day_count": order_day_count,
+            "daily_average": round(order_count / order_day_count, 2),
+            "private_daily_average": round(private_order_count / order_day_count, 2),
+            "self_arrival_daily_average": round(self_arrival_order_count / order_day_count, 2),
         },
 
         "overflow": {
@@ -29351,6 +29357,85 @@ async def delete_maintenance_record(
         url=f"/maintenance-records?store={store}&year={year}&month={month}",
         status_code=303
     )
+
+
+# ===================== 到店打卡满勤活动 =====================
+from database import StoreAttendanceActivity
+from attendance_activity import month_bounds, parse_rules, display_rules, attendance_rows
+
+
+def _attendance_stores(session, user):
+    active = get_active_store_name_list(session)
+    if user.role == "admin":
+        return active
+    duty = _get_employee_duty_store_names_for_date(session, user.id, date.today())
+    return [name for name in active if name in duty]
+
+
+def _attendance_redirect(store, month, **message):
+    return RedirectResponse('/store-attendance?' + urlencode(dict(store=store, month=month, **message)), status_code=303)
+
+
+@app.get('/store-attendance')
+async def store_attendance_page(request: Request, store: str = '', month: str = '', keyword: str = '',
+                                session: Session = Depends(get_session), user: Optional[User] = Depends(get_current_user)):
+    if not user:
+        return RedirectResponse('/login?error=请先登录', status_code=303)
+    month = month or date.today().strftime('%Y-%m')
+    try:
+        month_bounds(month)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    stores = _attendance_stores(session, user)
+    store = store.strip() or (stores[0] if stores else '')
+    if store and store not in stores:
+        raise HTTPException(403, '无权限访问该门店')
+    activity = session.exec(select(StoreAttendanceActivity).where(
+        StoreAttendanceActivity.store_name == store, StoreAttendanceActivity.month == month)).first() if store else None
+    rows = attendance_rows(session, store, month, keyword) if store else []
+    return templates.TemplateResponse('store_attendance.html', dict(
+        request=request, current_user=user, page_name='store_attendance', current_store=store,
+        store_options=stores, month=month, keyword=keyword, activity=activity,
+        rules=display_rules(activity), rows=rows))
+
+
+@app.post('/store-attendance/save')
+async def save_store_attendance(store: str = Form(...), month: str = Form(...), action: str = Form(...),
+                                version: int = Form(0), counts: Optional[List[str]] = Form(None),
+                                amounts: Optional[List[str]] = Form(None),
+                                session: Session = Depends(get_session), user: Optional[User] = Depends(get_current_user)):
+    if not user:
+        return RedirectResponse('/login?error=请先登录', status_code=303)
+    if store not in _attendance_stores(session, user):
+        raise HTTPException(403, '无权限管理该门店活动')
+    try:
+        month_bounds(month)
+        if action not in {'create', 'rules', 'enable', 'disable'}:
+            raise ValueError('无效操作')
+        rules = parse_rules(counts or [], amounts or []) if action in {'create', 'rules'} else None
+    except ValueError as exc:
+        return _attendance_redirect(store, month, error=str(exc))
+    # Serialize writes and reject stale forms, including concurrent duplicate creation.
+    _begin_immediate_write(session)
+    activity = session.exec(select(StoreAttendanceActivity).where(
+        StoreAttendanceActivity.store_name == store, StoreAttendanceActivity.month == month)).first()
+    if (action == 'create' and activity) or (action != 'create' and (not activity or activity.version != version)):
+        session.rollback()
+        return _attendance_redirect(store, month, error='活动已被修改，请刷新页面后重试')
+    if action == 'create':
+        activity = StoreAttendanceActivity(store_name=store, month=month)
+    if rules is not None:
+        activity.rules_json = json.dumps(rules, ensure_ascii=False)
+    if action in {'enable', 'disable'}:
+        activity.enabled = action == 'enable'
+    if action != 'create':
+        activity.version += 1
+    activity.updated_at = datetime.now()
+    activity.updated_by = user.display_name
+    session.add(activity)
+    session.commit()
+    messages = {'create': '活动已新建，可点击开启活动', 'rules': '规则已保存', 'enable': '活动已开启', 'disable': '活动已关闭'}
+    return _attendance_redirect(store, month, success=messages[action])
 
 
 # ===================== 当天门店工作内容 页面 =====================

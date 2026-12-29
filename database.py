@@ -1855,6 +1855,19 @@ class CommonIssueReasonSolution(SQLModel, table=True):
     created_at: datetime = Field(default_factory=datetime.now, index=True)
     updated_at: datetime = Field(default_factory=datetime.now, index=True)
 
+class StoreAttendanceActivity(SQLModel, table=True):
+    """每店每月独立的到店奖励配置，金额以分保存。"""
+    __table_args__ = (UniqueConstraint("store_name", "month", name="uq_store_attendance_month"),)
+    id: Optional[int] = Field(default=None, primary_key=True)
+    store_name: str = Field(index=True)
+    month: str = Field(index=True)
+    enabled: bool = False
+    rules_json: str = "[]"
+    version: int = 1
+    updated_by: Optional[str] = None
+    updated_at: datetime = Field(default_factory=datetime.now)
+
+
 # =========== 函数定义 =============
 
 def create_db_and_tables():

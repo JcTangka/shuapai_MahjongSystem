@@ -243,9 +243,15 @@
                     </a>
                 </li>
                 <li>
-                    <a href="/daily-store-work" class="nav-link {% if page_name == 'daily_store_work' %}active{% endif %}">
-                        <i class="bi bi-clipboard2-check"></i> 当天门店工作内容
+                    <a href="#storeWorkMenu" class="nav-link" data-bs-toggle="collapse" aria-controls="storeWorkMenu" aria-expanded="{{ 'true' if page_name in ['daily_store_work', 'store_attendance'] else 'false' }}">
+                        <i class="bi bi-clipboard2-check"></i> 门店工作管理
                     </a>
+                    <div id="storeWorkMenu" class="collapse {% if page_name in ['daily_store_work', 'store_attendance'] %}show{% endif %}">
+                        <ul class="list-unstyled ps-3">
+                            <li><a href="/daily-store-work" class="nav-link {% if page_name == 'daily_store_work' %}active{% endif %}">当天门店工作内容</a></li>
+                            <li><a href="/store-attendance{% if current_store %}?store={{ current_store | urlencode }}{% endif %}" class="nav-link {% if page_name == 'store_attendance' %}active{% endif %}">到店打卡满勤活动</a></li>
+                        </ul>
+                    </div>
                 </li>
 
 <!--                <li>-->

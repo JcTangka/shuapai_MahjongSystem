@@ -463,6 +463,24 @@
       </div>
     </div>
 
+    <div class="row g-3 mb-4">
+      {% for title, value, numerator in [
+        ('平均每日订单数', stats.order.daily_average, '总订单数'),
+        ('平均每日私域组局订单数', stats.order.private_daily_average, '私域组局订单数'),
+        ('平均每日自主到店订单数', stats.order.self_arrival_daily_average, '自主到店订单数')
+      ] %}
+      <div class="col-lg-4">
+        <div class="metric-card">
+          <div class="metric-title">{{ title }}</div>
+          <div class="metric-value">
+            {{ "%.2f"|format(value) }}<span class="big-number-unit">桌/天</span>
+          </div>
+          <div class="metric-sub">{{ numerator }} ÷ 所选区间 {{ stats.order.day_count }} 天（含起止日期及无订单日）</div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+
     <div class="chart-box">
       <div class="fw-bold mb-1">订单趋势</div>
       <div class="section-subtitle mb-3">堆叠展示每日私域组局订单与自主到店订单</div>

@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% block title %}到店打卡满勤活动{% endblock %}
+{% block breadcrumb %}门店工作管理 / 到店打卡满勤活动{% endblock %}
+{% block content %}
+<h4 class="fw-bold mb-3">到店打卡满勤活动</h4>
+{% for key, color in [('error', 'danger'), ('success', 'success')] %}
+{% if request.query_params.get(key) %}<div class="alert alert-{{ color }}">{{ request.query_params.get(key) }}</div>{% endif %}
+{% endfor %}
+<form method="get" class="row g-3 align-items-end bg-light border rounded-3 p-3 mb-3">
+    <div class="col-md-3"><label class="form-label" for="store-filter">选择门店</label>
+        <select name="store" id="store-filter" class="form-select">{% for name in store_options %}<option value="{{ name }}" {% if name == current_store %}selected{% endif %}>{{ name }}</option>{% endfor %}</select>
+    </div>
+    <div class="col-md-3"><label class="form-label" for="month-filter">筛选月份</label><input id="month-filter" type="month" name="month" value="{{ month }}" class="form-control" required></div>
+    <div class="col-md-4"><label class="form-label" for="user-filter">搜索用户</label><input id="user-filter" name="keyword" value="{{ keyword }}" placeholder="昵称 / 微信号" class="form-control"></div>
+    <div class="col-md-2"><button class="btn btn-primary w-100">筛选</button></div>
+</form>
+{% if current_store %}
+<div class="card mb-3"><div class="card-body">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div><strong>{{ current_store }} · {{ month }} 活动</strong>
+            <span class="badge {{ 'bg-success' if activity and activity.enabled else 'bg-secondary' }} ms-2">{{ '已开启' if activity and activity.enabled else ('已关闭' if activity else '尚未创建') }}</span>
+        </div>
+        {% if activity %}
+        <form method="post" action="/store-attendance/save">
+            <input type="hidden" name="store" value="{{ current_store }}"><input type="hidden" name="month" value="{{ month }}"><input type="hidden" name="version" value="{{ activity.version }}">
+            <button name="action" value="{{ 'disable' if activity.enabled else 'enable' }}" class="btn {{ 'btn-outline-secondary' if activity.enabled else 'btn-success' }}">{{ '关闭活动' if activity.enabled else '开启活动' }}</button>
+        </form>
+        {% endif %}
+    </div>
+    <div class="text-muted small mb-3">规则仅适用于所选门店和月份。到店次数沿用客户管理口径：按预约日期统计已组齐牌局，同一用户同一场计一次，同日多场分别计数。关闭活动后保留规则和统计供查询；奖励由门店另行办理。</div>
+    <form method="post" action="/store-attendance/save" id="rules-form">
+        <input type="hidden" name="store" value="{{ current_store }}"><input type="hidden" name="month" value="{{ month }}"><input type="hidden" name="version" value="{{ activity.version if activity else 0 }}">
+        <input type="hidden" name="action" value="{{ 'rules' if activity else 'create' }}">
+        <div id="rule-list">
+            {% for rule in rules %}
+            <div class="rule-row d-flex flex-wrap align-items-center gap-2 mb-2">
+                <span>本月到店</span><input name="counts" type="number" min="1" max="999999" step="1" value="{{ rule.count }}" aria-label="到店次数" class="form-control w-auto" required>
+                <span>次，奖励</span><input name="amounts" type="number" min="0.01" max="99999999.99" step="0.01" value="{{ rule.amount }}" aria-label="奖励金额" class="form-control w-auto" required><span>元</span>
+                <button type="button" class="btn btn-outline-danger remove-rule">删除规则</button>
+            </div>
+            {% endfor %}
+        </div>
+        <div class="d-flex gap-2 mt-3"><button type="button" class="btn btn-outline-primary" id="add-rule">新增规则</button><button class="btn btn-primary">{{ '保存规则' if activity else '新建活动' }}</button></div>
+        <div id="rule-limit" class="form-text">至少保留1条规则，最多50条；同一到店次数只能设置一条规则。</div>
+    </form>
+</div></div>
+<div class="text-muted small mb-2">{{ month }} 到店用户：{{ rows | length }} 人{% if keyword %}（搜索结果）{% endif %}</div>
+<div class="table-responsive bg-white border rounded-3">
+<table class="table table-hover align-middle mb-0">
+    <thead class="table-light"><tr><th>序号</th><th>本月到店用户昵称 / 微信号</th><th>到店次数（点击查看记录）</th><th>本月还需到店签到次数</th></tr></thead>
+    <tbody>
+    {% for row in rows %}
+    <tr>
+        <td>{{ loop.index }}</td><td><div>{{ row.nickname }}</div><small class="text-muted">{{ row.wechat_id }}</small></td>
+        <td><details><summary class="text-primary" style="cursor:pointer">{{ row.count }} 次</summary>
+            <ul class="list-unstyled mt-2 mb-0 small">{% for visit in row.visits %}<li class="mb-1">{{ visit.date }}号 {{ visit.time }} {{ visit.stakes }} {{ visit.game_type }} {{ visit.store }}</li>{% endfor %}</ul>
+        </details></td>
+        <td>{% for rule in rules %}<div class="mb-1">到店 {{ rule.count }} 次 · 奖励 {{ rule.amount }} 元：{% if row.count >= rule.count %}<span class="text-success">已达标（还剩0次）</span>{% else %}距离奖励 {{ rule.amount }} 元还剩 <strong>{{ rule.count - row.count }}</strong> 次{% endif %}</div>{% else %}<span class="text-muted">尚未设置活动规则</span>{% endfor %}</td>
+    </tr>
+    {% else %}<tr><td colspan="4" class="text-center text-muted py-4">所选门店、月份及搜索条件下暂无到店用户</td></tr>{% endfor %}
+    </tbody>
+</table></div>
+{% else %}<div class="alert alert-info">暂无可管理的门店，请先开始带店后查看。</div>{% endif %}
+<template id="rule-template">
+    <div class="rule-row d-flex flex-wrap align-items-center gap-2 mb-2">
+        <span>本月到店</span><input name="counts" type="number" min="1" max="999999" step="1" aria-label="到店次数" class="form-control w-auto" required>
+        <span>次，奖励</span><input name="amounts" type="number" min="0.01" max="99999999.99" step="0.01" aria-label="奖励金额" class="form-control w-auto" required><span>元</span>
+        <button type="button" class="btn btn-outline-danger remove-rule">删除规则</button>
+    </div>
+</template>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+    const list = document.getElementById('rule-list');
+    if (!list) return;
+    const add = document.getElementById('add-rule');
+    function refresh() {
+        add.disabled = list.children.length >= 50;
+        list.querySelectorAll('.remove-rule').forEach(button => { button.disabled = list.children.length <= 1; });
+    }
+    function appendRule() {
+        if (list.children.length >= 50) return;
+        list.appendChild(document.getElementById('rule-template').content.cloneNode(true));
+        refresh();
+    }
+    add.addEventListener('click', appendRule);
+    list.addEventListener('click', event => {
+        const button = event.target.closest('.remove-rule');
+        if (button && list.children.length > 1) { button.closest('.rule-row').remove(); refresh(); }
+    });
+    if (!list.children.length) appendRule();
+    refresh();
+})();
+</script>
+{% endblock %}
