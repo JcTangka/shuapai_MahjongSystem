@@ -1378,7 +1378,7 @@
 
                         <div class="col-12">
                             <label class="form-label fw-bold">整桌备注</label>
-                            <textarea class="form-control" rows="3" name="table_note" id="self_arrival_add_table_note" placeholder="填写后会同步到待办及信息同步区"></textarea>
+                            <textarea class="form-control" rows="3" name="table_note" id="self_arrival_add_table_note" placeholder="填写后会同步到客户/门店备注记录区"></textarea>
                             <div class="self-arrival-note mt-1">非“代客收款”类型不会进入系统内收款结算，费用将自动记为 0。</div>
                         </div>
                     </div>
@@ -1506,7 +1506,7 @@
 
                         <div class="col-12">
                             <label class="form-label fw-bold">整桌备注</label>
-                            <textarea class="form-control" rows="3" name="table_note" id="self_arrival_edit_table_note" placeholder="填写后会同步到待办及信息同步区"></textarea>
+                            <textarea class="form-control" rows="3" name="table_note" id="self_arrival_edit_table_note" placeholder="填写后会同步到客户/门店备注记录区"></textarea>
                             <div class="self-arrival-note mt-1">非“代客收款”类型不会参与系统内收款结算。</div>
                         </div>
                     </div>
@@ -1743,7 +1743,7 @@
                         </div>
                         <div class="overflow-form-note mt-3">
                             参与人规则与常规单保持一致：昵称和微信号必须成对填写；微信号为6到20位，以英文字母、下划线或减号开头，仅可包含英文字母、数字、下划线和减号；同一局内相同微信号不能对应不同昵称。<br>
-                            若参与人备注有内容，后端保存后会同步联动到“待办及信息同步区”。
+                            若参与人备注有内容，后端保存后会同步联动到“客户/门店备注记录区”。
                         </div>
                     </div>
                 </div>
@@ -2500,7 +2500,7 @@
 
     const STORE_BALANCE_ENTRY_ITEMS = {
         income: ['加时费', '补差价', '客赠'],
-        expense: ['打款大总管'],
+        expense: ['打款大总管', '花呗/信用卡手续费'],
     };
     let storeBalanceRecordsOffset = 0;
 

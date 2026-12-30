@@ -1794,16 +1794,47 @@ class EmployeeNotification(SQLModel, table=True):
 
 
 # ===================== 当天门店工作内容 =====================
+class DailyStoreWorkCompletion(SQLModel, table=True):
+    __tablename__ = "dailystoreworkcompletion"
+    __table_args__ = (UniqueConstraint("item_id", "user_id", name="uq_daily_work_completer"),)
+    id: Optional[int] = Field(default=None, primary_key=True)
+    item_id: int = Field(foreign_key="dailystoreworkitem.id", index=True)
+    user_id: int = Field(foreign_key="user.id")
+    employee_name: str
+    completed_at: datetime = Field(default_factory=datetime.now)
+
+
+class DailyStoreWorkRule(SQLModel, table=True):
+    __tablename__ = "dailystoreworkrule"
+    id: Optional[int] = Field(default=None, primary_key=True)
+    store_name: str
+    shift_type: str
+    content: str
+    start_date: date
+    end_date: Optional[date] = None
+    is_active: bool = True
+    is_deleted: bool = False
+    assigned_by_user_id: int
+    assigned_by_name: str
+    created_at: datetime = Field(default_factory=datetime.now)
+    updated_at: datetime = Field(default_factory=datetime.now)
+
+
 class DailyStoreWorkItem(SQLModel, table=True):
     """
     管理员按门店派发的当天工作内容。
     """
     __tablename__ = "dailystoreworkitem"
+    __table_args__ = (UniqueConstraint("rule_id", "work_date", name="uq_daily_work_rule_date_model"),)
 
     id: Optional[int] = Field(default=None, primary_key=True)
 
     store_name: str = Field(index=True)
     content: str
+    work_date: Optional[date] = Field(default=None, index=True)
+    shift_type: str = ""
+    rule_id: Optional[int] = Field(default=None, index=True)
+    is_deleted: bool = False
 
     # pending / completed
     status: str = Field(default="pending", index=True)
@@ -1868,10 +1899,73 @@ class StoreAttendanceActivity(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=datetime.now)
 
 
+class InformationSyncPost(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    content: str
+    author_id: int = Field(foreign_key="user.id", index=True)
+    author_name: str
+    created_at: datetime = Field(default_factory=datetime.now, index=True)
+    revision: int = 1
+    updated_at: Optional[datetime] = None
+    updated_by: Optional[str] = None
+    is_deleted: bool = False
+
+
+class InformationSyncReceipt(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("post_id", "user_id", name="uq_information_sync_recipient"),)
+    id: Optional[int] = Field(default=None, primary_key=True)
+    post_id: int = Field(foreign_key="informationsyncpost.id", index=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    recipient_name: str
+    viewed_at: Optional[datetime] = None
+    acknowledged_at: Optional[datetime] = Field(default=None, index=True)
+
+
+class LostPropertyRecord(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    store_name: str = Field(index=True)
+    owner_name: str = ""
+    room_name: str = ""
+    registered_on: date = Field(default_factory=date.today, index=True)
+    registered_by_id: int = Field(foreign_key="user.id")
+    registered_by_name: str
+    storage_location: str
+    item_description: str
+    status: str = "待认领"
+    version: int = 1
+    created_at: datetime = Field(default_factory=datetime.now)
+
+
+class LostPropertyStatusLog(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    record_id: int = Field(foreign_key="lostpropertyrecord.id", index=True)
+    operator_id: int = Field(foreign_key="user.id")
+    operator_name: str
+    old_status: str
+    new_status: str
+    operated_at: datetime = Field(default_factory=datetime.now, index=True)
+
+
 # =========== 函数定义 =============
+
+def migrate_information_sync_fields(target_engine=None):
+    with (target_engine or engine).begin() as conn:
+        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(informationsyncpost)")}
+        if not columns:
+            return
+        for name, ddl in {
+            "revision": "INTEGER NOT NULL DEFAULT 1",
+            "updated_at": "DATETIME",
+            "updated_by": "VARCHAR",
+            "is_deleted": "BOOLEAN NOT NULL DEFAULT 0",
+        }.items():
+            if name not in columns:
+                conn.exec_driver_sql(f"ALTER TABLE informationsyncpost ADD COLUMN {name} {ddl}")
+
 
 def create_db_and_tables():
     SQLModel.metadata.create_all(engine)
+    migrate_information_sync_fields()
 
     migrate_store_room_settings_table()
     migrate_store_balance_fields()
@@ -2753,7 +2847,6 @@ def rebuild_recommendation_pool_snapshot(
                 "visit_count": 0,
                 "last_visit_at": played_at,
                 "play_counts": {},
-                "play_types": {},
                 "smoke_counts": {"smoking": 0, "non_smoking": 0},
                 "time_counts": {0: 0, 1: 0, 2: 0, 3: 0},
                 "huansan_count": 0,
@@ -2770,7 +2863,6 @@ def rebuild_recommendation_pool_snapshot(
             item["time_counts"][time_bucket] += 1
             if play_label:
                 item["play_counts"][play_label] = item["play_counts"].get(play_label, 0) + 1
-                item["play_types"][play_label] = game_type
                 if game_type == "换三":
                     item["huansan_count"] += 1
                 elif game_type == "定缺":
@@ -2786,15 +2878,13 @@ def rebuild_recommendation_pool_snapshot(
     for (store_name, wechat_id), item in stats.items():
         last_visit_at = item["last_visit_at"]
 
-        allowed_play_labels = []
-        for play_label, play_count in item["play_counts"].items():
-            game_type = item["play_types"].get(play_label, "")
-            if game_type == "换三" and item["huansan_count"] < item["dingque_count"]:
-                continue
-            if game_type == "定缺" and item["dingque_count"] < item["huansan_count"]:
-                continue
-            if play_count > 0:
-                allowed_play_labels.append(play_label)
+        # 按完整的“分数＋玩法”比较次数，仅进入最多的规则池；并列最多时同时入池。
+        max_play_count = max(item["play_counts"].values(), default=0)
+        allowed_play_labels = [
+            play_label
+            for play_label, play_count in item["play_counts"].items()
+            if play_count == max_play_count and play_count > 0
+        ]
         if not allowed_play_labels:
             continue
 
@@ -2963,7 +3053,7 @@ def migrate_recommendation_prerequisite_tables():
     time_bucket_version_key = "recommendation_time_bucket_version"
     time_bucket_version = "5_bucket_v1"
     snapshot_version_key = "recommendation_snapshot_version"
-    snapshot_version = "recommendation_pool_v5"
+    snapshot_version = "recommendation_pool_v6"
     needs_time_bucket_rebuild = True
     needs_snapshot_full_rebuild = True
 
@@ -4057,11 +4147,11 @@ def migrate_employee_type_tables():
         """))
 
 
-def migrate_daily_store_work_item_table():
+def migrate_daily_store_work_item_table(target_engine=None):
     """
     当天门店工作内容表。
     """
-    with engine.begin() as conn:
+    with (target_engine or engine).begin() as conn:
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS dailystoreworkitem (
                 id INTEGER PRIMARY KEY,
@@ -4100,6 +4190,27 @@ def migrate_daily_store_work_item_table():
             CREATE INDEX IF NOT EXISTS ix_dailystoreworkitem_completed_by_user_id
             ON dailystoreworkitem (completed_by_user_id)
         """))
+
+
+    with (target_engine or engine).begin() as conn:
+        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(dailystoreworkitem)")}
+        for name, ddl in {"work_date": "DATE", "shift_type": "VARCHAR NOT NULL DEFAULT ''",
+                          "rule_id": "INTEGER", "is_deleted": "BOOLEAN NOT NULL DEFAULT 0"}.items():
+            if name not in columns:
+                conn.exec_driver_sql(f"ALTER TABLE dailystoreworkitem ADD COLUMN {name} {ddl}")
+        conn.exec_driver_sql("UPDATE dailystoreworkitem SET work_date = date(assigned_at) WHERE work_date IS NULL")
+        conn.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_work_rule_date ON dailystoreworkitem(rule_id, work_date) WHERE rule_id IS NOT NULL")
+
+
+    DailyStoreWorkCompletion.__table__.create(target_engine or engine, checkfirst=True)
+    with (target_engine or engine).begin() as conn:
+        conn.exec_driver_sql("""
+            INSERT OR IGNORE INTO dailystoreworkcompletion (item_id, user_id, employee_name, completed_at)
+            SELECT id, completed_by_user_id, COALESCE(completed_by_name, ''),
+                   COALESCE(completed_at, updated_at, assigned_at, CURRENT_TIMESTAMP)
+            FROM dailystoreworkitem
+            WHERE status = 'completed' AND completed_by_user_id IS NOT NULL
+        """)
 
 
 def migrate_common_issue_tables():

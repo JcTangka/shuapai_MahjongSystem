@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}信息同步详情{% endblock %}
+{% block breadcrumb %}<i class="bi bi-people"></i> 门店信息协作 / 信息同步{% endblock %}
+{% block content %}
+<div class="card" id="informationSyncVersion" data-post-id="{{ post.id }}" data-revision="{{ post.revision }}"><div class="card-body p-4">
+    <h4 class="fw-bold"><i class="bi bi-megaphone me-2"></i>信息同步</h4>
+    <div class="text-muted small mb-4">发布人：{{ post.author_name }} · {{ post.created_at.strftime('%Y-%m-%d %H:%M') }}</div>
+    {% if post.updated_at %}<div class="text-muted small mb-3">最近编辑：{{ post.updated_by }} · {{ post.updated_at.strftime('%Y-%m-%d %H:%M') }}（更新后需重新确认）</div>{% endif %}
+    <div class="mb-4" style="white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.9">{{ post.content }}</div>
+    {% if receipt and not receipt.acknowledged_at %}
+    <div class="alert alert-warning">阅读后请确认；确认全部待阅内容后才能继续使用系统。</div>
+    <form method="post" action="/information-sync/{{ post.id }}/acknowledge"><input type="hidden" name="revision" value="{{ post.revision }}"><button class="btn btn-primary btn-lg"><i class="bi bi-check2-circle me-1"></i>我已阅读 / 我已知晓</button></form>
+    {% elif receipt %}<div class="alert alert-success">已于 {{ receipt.acknowledged_at.strftime('%Y-%m-%d %H:%M') }} 确认知晓</div>{% endif %}
+    {% if current_user.role == 'admin' or post.author_id == current_user.id %}
+    <div class="d-flex gap-2 mt-3">
+        <button class="btn btn-outline-secondary btn-sm" data-bs-toggle="collapse" data-bs-target="#editSyncContent"><i class="bi bi-pencil-square me-1"></i>编辑</button>
+        <form method="post" action="/information-sync/{{ post.id }}/delete" onsubmit="return confirm('确认删除这条同步信息？删除后将取消该条待确认提醒。');"><input type="hidden" name="revision" value="{{ post.revision }}"><button class="btn btn-outline-danger btn-sm"><i class="bi bi-trash me-1"></i>删除</button></form>
+    </div>
+    <div id="editSyncContent" class="collapse {% if request.query_params.get('edit') == '1' %}show{% endif %}">
+        <form method="post" action="/information-sync/{{ post.id }}/edit" class="border rounded p-3 mt-3">
+            <input type="hidden" name="revision" value="{{ post.revision }}">
+            <label class="form-label fw-bold" for="editSyncText">编辑同步内容</label>
+            <textarea id="editSyncText" name="content" class="form-control" rows="7" maxlength="20000" required>{{ post.content }}</textarea>
+            <div class="form-text mb-3">保存后将重新通知所有启用的店长，已确认人员也需重新阅读确认。</div>
+            <button class="btn btn-primary">保存并重新通知</button>
+        </form>
+    </div>
+    {% endif %}
+    <a class="d-inline-block mt-3" href="/information-sync">返回信息同步列表</a>
+</div></div>
+{% if receipts %}
+<div class="card mt-4"><div class="card-body"><h5>店长确认记录</h5><div class="table-responsive"><table class="table mb-0"><thead><tr><th>店长</th><th>首次查看</th><th>确认知晓</th></tr></thead><tbody>
+{% for item in receipts %}<tr><td>{{ item.recipient_name }}</td><td>{{ item.viewed_at.strftime('%Y-%m-%d %H:%M') if item.viewed_at else '尚未查看' }}</td><td>{{ item.acknowledged_at.strftime('%Y-%m-%d %H:%M') if item.acknowledged_at else '待确认' }}</td></tr>{% endfor %}
+</tbody></table></div></div></div>
+{% endif %}
+{% endblock %}

@@ -43,7 +43,7 @@ from database import (GameRecord, GamePaymentItem, Store, StoreBalanceChangeReco
                       PublicTrafficLead, ContactCustomerFollowup, StoreWechatRestrictionEvent,
                       CancelledGameContactSnapshot,
                       SelfArrivalCustomer, NewCustomerPullRecord,
-                      EmployeeDutySession, DailyStoreWorkItem,
+                      EmployeeDutySession, DailyStoreWorkItem, DailyStoreWorkRule, DailyStoreWorkCompletion,
                       CommonIssue, CommonIssueReasonSolution,
                         # V3 员工管理 / 请假 / 考勤 / 工资流水 / 团队管理
                       EmployeeProfile,
@@ -5617,7 +5617,7 @@ STORE_BALANCE_ACCOUNTS = {
 }
 STORE_BALANCE_ENTRY_ITEMS = {
     "income": {"加时费", "补差价", "客赠"},
-    "expense": {"打款大总管"},
+    "expense": {"打款大总管", "花呗/信用卡手续费"},
 }
 
 ACTIVE_PAYMENT_TYPES = (
@@ -11315,7 +11315,7 @@ STORE_DUTY_NON_BLOCKING_SELF_CHECKS = (
         "门店微信受限待补拉提示",
         None,
     ),
-    (STORE_DUTY_HANDOVER_ACK_FORM_VALUE, "待办及信息同步提示", None),
+    (STORE_DUTY_HANDOVER_ACK_FORM_VALUE, "客户/门店备注记录提示", None),
     (
         STORE_DUTY_DEPOSIT_ACK_FORM_VALUE,
         "押金备注提示",
@@ -11715,7 +11715,7 @@ def _store_wechat_restriction_pending_contacts(
     clean_employee_name = _normalize_text(employee_name)
     game_filters = [
         GameRecord.record_source != FORMED_SOURCE_SELF_ARRIVAL,
-        GameRecord.status.in_(["unformed", "formed"]),
+        GameRecord.status == "formed",
         GameRecord.record_date >= scan_start.date(),
         GameRecord.record_date <= scan_end.date(),
         GameRecord.store_name.in_(clean_store_names),
@@ -11747,41 +11747,6 @@ def _store_wechat_restriction_pending_contacts(
                     "contact_at": contact_at,
                     "restriction_event_id": event.id,
                 }
-
-    snapshot_filters = [
-        CancelledGameContactSnapshot.store_name.in_(clean_store_names),
-        CancelledGameContactSnapshot.reservation_time >= scan_start,
-        CancelledGameContactSnapshot.reservation_time < scan_end,
-    ]
-    if clean_employee_name:
-        snapshot_filters.append(CancelledGameContactSnapshot.employee_name == clean_employee_name)
-    snapshots = session.exec(
-        select(CancelledGameContactSnapshot).where(*snapshot_filters)
-    ).all()
-    for snapshot in snapshots:
-        store_name = _normalize_text(snapshot.store_name)
-        contact_at = snapshot.reservation_time
-        event = matching_event(store_name, contact_at)
-        nickname = _normalize_text(snapshot.nickname)
-        wechat_id = _normalize_text(snapshot.wechat_id)
-        if (
-            not event
-            or not nickname
-            or not wechat_id
-            or _is_pull_placeholder_player(nickname, wechat_id)
-        ):
-            continue
-        key = (store_name, wechat_id)
-        existing = pending_candidates.get(key)
-        if not existing or contact_at < existing["contact_at"]:
-            pending_candidates[key] = {
-                "store_name": store_name,
-                "wechat_id": wechat_id,
-                "nickname": nickname,
-                "employee_name": _normalize_text(snapshot.employee_name),
-                "contact_at": contact_at,
-                "restriction_event_id": event.id,
-            }
 
     if not pending_candidates:
         return {}
@@ -11842,11 +11807,14 @@ def _build_store_wechat_restriction_duty_notice(
         session,
         store_names,
         as_of=clicked_at,
+        employee_name=duty.employee_name,
     )
     lines = []
     for store_name in store_names:
         if store_name in active_map:
             count = sum(1 for item_store, _ in shift_pending if item_store == store_name)
+            if not count:
+                continue
             lines.append(f"{store_name}微信受限中，本班新增待补拉顾客 {count} 人。")
             continue
         count = sum(1 for item_store, _ in all_pending if item_store == store_name)
@@ -11859,6 +11827,8 @@ def _build_recovered_store_wechat_pending_notice(
         session: Session,
         store_names: List[str],
         at_time: Optional[datetime] = None,
+        *,
+        employee_name: str,
 ) -> str:
     current_time = at_time or datetime.now()
     active_store_names = set(
@@ -11868,6 +11838,7 @@ def _build_recovered_store_wechat_pending_notice(
         session,
         store_names,
         as_of=current_time,
+        employee_name=employee_name,
     )
     lines = []
     for store_name in store_names:
@@ -11883,6 +11854,8 @@ def _run_store_duty_contact_customer_self_check(
         session: Session,
         duty: EmployeeDutySession,
         clicked_at: datetime,
+        *,
+        recovered_only: bool = False,
 ) -> dict:
     """交接前按统一校验时段检查当前店长、当前负责门店的接触顾客跟进。"""
     store_names = _decode_duty_store_names(duty.store_names_json)
@@ -11891,12 +11864,30 @@ def _run_store_duty_contact_customer_self_check(
     if not store_names or not employee_name:
         return result
 
+    active_restrictions = _active_store_wechat_restriction_map(session, store_names, clicked_at)
+    pending = _store_wechat_restriction_pending_contacts(
+        session, store_names, as_of=clicked_at, employee_name=employee_name,
+    )
+    recovered_items = [
+        f"{store_name}｜{item['nickname']}｜{wechat_id}"
+        for (store_name, wechat_id), item in sorted(pending.items())
+        if store_name not in active_restrictions
+    ]
+    if recovered_items:
+        result["blocking_messages"].append(
+            "以下‘我的接触顾客’所在门店微信已恢复，但尚未勾选门店私域群聊邀请，无法结束带店或调整门店：\n"
+            + _format_store_duty_customer_check_items(recovered_items)
+        )
+
+    if recovered_only:
+        return result
+
     window_start, window_end = _store_duty_customer_check_window(clicked_at)
     contacts = {}
     games = session.exec(
         select(GameRecord).where(
             GameRecord.record_source != FORMED_SOURCE_SELF_ARRIVAL,
-            GameRecord.status.in_(["unformed", "formed"]),
+            GameRecord.status == "formed",
             GameRecord.record_date >= window_start.date(),
             GameRecord.record_date <= window_end.date(),
             GameRecord.store_name.in_(store_names),
@@ -11914,21 +11905,6 @@ def _run_store_duty_contact_customer_self_check(
                 continue
             key = (_normalize_text(game.store_name), wechat_id)
             contacts.setdefault(key, nickname)
-
-    snapshots = session.exec(
-        select(CancelledGameContactSnapshot).where(
-            CancelledGameContactSnapshot.employee_name == employee_name,
-            CancelledGameContactSnapshot.store_name.in_(store_names),
-            CancelledGameContactSnapshot.reservation_time >= window_start,
-            CancelledGameContactSnapshot.reservation_time < window_end,
-        )
-    ).all()
-    for snapshot in snapshots:
-        nickname = _normalize_text(snapshot.nickname)
-        wechat_id = _normalize_text(snapshot.wechat_id)
-        if not nickname or not wechat_id or _is_pull_placeholder_player(nickname, wechat_id):
-            continue
-        contacts.setdefault((_normalize_text(snapshot.store_name), wechat_id), nickname)
 
     if not contacts:
         return result
@@ -12065,7 +12041,7 @@ def _build_store_duty_handover_notice(
             lines.append(f"{idx}.{summary}")
             lines.append(detail)
     else:
-        lines.append("本月截至当前暂无已解决的待办及信息同步。")
+        lines.append("本月截至当前暂无已解决的客户/门店备注记录。")
 
     lines.append("")
     lines.append("📣 是否已完成收支群报备")
@@ -12328,6 +12304,9 @@ def _run_store_duty_store_release_checks(
     return result
 
 
+import daily_work
+
+
 def _build_daily_store_work_url(
         work_date: date,
         store: str = "",
@@ -12355,8 +12334,10 @@ def _user_can_access_daily_work_item(
 ) -> bool:
     if user.role == "admin":
         return True
-    assigned_date = item.assigned_at.date() if item.assigned_at else date.today()
-    return item.store_name in _get_employee_duty_store_names_for_date(session, user.id, assigned_date)
+    assigned_date = item.work_date or (item.assigned_at.date() if item.assigned_at else date.today())
+    shift = _get_shift_type_for_employee_on_date(session, user.display_name, assigned_date)
+    return (not item.is_deleted and (not item.shift_type or item.shift_type == shift)
+            and item.store_name in _get_employee_duty_store_names_for_date(session, user.id, assigned_date))
 
 
 def _daily_store_work_payload(item: DailyStoreWorkItem) -> dict:
@@ -12364,10 +12345,14 @@ def _daily_store_work_payload(item: DailyStoreWorkItem) -> dict:
         "id": item.id,
         "store_name": item.store_name,
         "content": item.content,
+        "shift_type": item.shift_type,
+        "shift_label": SHIFT_LABEL_MAP.get(item.shift_type, "不限班次"),
+        "rule_id": item.rule_id,
+
         "status": item.status,
         "status_label": DAILY_WORK_STATUS_LABELS.get(item.status, item.status or ""),
         "assigned_by_name": item.assigned_by_name,
-        "assigned_at_str": item.assigned_at.strftime("%Y-%m-%d %H:%M") if item.assigned_at else "",
+        "assigned_at_str": datetime.combine(item.work_date or item.assigned_at.date(), item.assigned_at.time()).strftime("%Y-%m-%d %H:%M") if item.assigned_at else "",
         "completed_by_name": item.completed_by_name or "",
         "completed_at_str": item.completed_at.strftime("%Y-%m-%d %H:%M") if item.completed_at else "",
     }
@@ -12558,6 +12543,9 @@ async def enforce_resigned_employee_read_only(request: Request, call_next):
 async def enforce_employee_duty_release(request: Request, call_next):
     request.state.has_unviewed_salary_confirmation = False
     path = request.url.path
+    # 同步通知必须可在开始带店之前阅读和确认，避免两个强制流程互相阻塞。
+    if path == "/information-sync" or path.startswith("/information-sync/"):
+        return await call_next(request)
     allowed_prefixes = ("/static",)
     allowed_paths = {
         "/login",
@@ -13087,6 +13075,7 @@ async def start_employee_store_duty(
         session,
         clean_store_names,
         now,
+        employee_name=user.display_name,
     )
     response = RedirectResponse(
         url=_build_root_redirect_url(
@@ -13146,6 +13135,17 @@ async def update_employee_store_duty_stores(
     removed_store_names = [name for name in old_store_names if name not in clean_store_names]
     clicked_at = datetime.now()
     release_warning_messages = []
+    contact_check = _run_store_duty_contact_customer_self_check(
+        session, active, clicked_at, recovered_only=True,
+    )
+    if contact_check["blocking_messages"]:
+        return RedirectResponse(
+            url=_build_root_redirect_url(
+                current_store or old_store_names[0],
+                error="\n".join(contact_check["blocking_messages"]),
+            ),
+            status_code=303,
+        )
     if removed_store_names:
         release_result = _run_store_duty_store_release_checks(
             session=session,
@@ -13188,6 +13188,7 @@ async def update_employee_store_duty_stores(
             session,
             added_store_names,
             clicked_at,
+            employee_name=user.display_name,
         )
         if added_notice:
             store_wechat_notice_parts.append(added_notice)
@@ -20762,13 +20763,6 @@ async def update_game_status(
                     status_code=303
                 )
 
-        if game.status == "unformed":
-            _snapshot_cancelled_unformed_game_contacts(
-                session=session,
-                game=game,
-                cancelled_by=user.display_name,
-            )
-
         pull_rows = session.exec(
             select(NewCustomerPullRecord).where(NewCustomerPullRecord.source_game_id == game.id)
         ).all()
@@ -25030,6 +25024,7 @@ async def read_customers(
         public_start_date: str = "",
         public_end_date: str = "",
         public_source_port: str = "all",
+        public_registrant: str = "",
         public_same_store_rate_store: str = "",
         contact_date_filter: str = "today",
         contact_start_date: str = "",
@@ -25122,6 +25117,15 @@ async def read_customers(
         if public_source_port != "all":
             lead_filters.append(PublicTrafficLead.source_port == public_source_port)
 
+        public_registrant = _normalize_text(public_registrant)
+        if public_registrant == "__unregistered__":
+            lead_filters.append(or_(PublicTrafficLead.created_by.is_(None), PublicTrafficLead.created_by == ""))
+        elif public_registrant:
+            lead_filters.append(PublicTrafficLead.created_by == public_registrant)
+        registrant_names = sorted({name for name in session.exec(select(User.display_name)).all() if name} | {user.display_name})
+        filter_registrant_names = sorted(set(registrant_names) | {
+            name for name in session.exec(select(PublicTrafficLead.created_by).distinct()).all() if name
+        })
         lead_stmt = (
             select(PublicTrafficLead)
             .where(*lead_filters)
@@ -25161,6 +25165,7 @@ async def read_customers(
             )
             public_lead_list.append({
                 "id": lead.id,
+                "registrant": lead.created_by or "",
                 "created_at": lead.created_at.strftime("%Y-%m-%d") if lead.created_at else "",
                 "source_port": lead.source_port,
                 "wechat_id": lead.wechat_id,
@@ -25174,6 +25179,9 @@ async def read_customers(
             **common_context,
             "public_date_filter": public_date_filter,
             "public_source_port": public_source_port,
+            "public_registrant": public_registrant,
+            "public_registrant_names": registrant_names,
+            "public_filter_registrant_names": filter_registrant_names,
             "public_same_store_rate_store": public_same_store_rate_store,
             "public_start_date": range_start.strftime("%Y-%m-%d"),
             "public_end_date": range_end.strftime("%Y-%m-%d"),
@@ -25403,7 +25411,7 @@ async def read_customers(
         games = session.exec(
             select(GameRecord).where(
                 GameRecord.record_source != FORMED_SOURCE_SELF_ARRIVAL,
-                GameRecord.status.in_(["unformed", "formed"]),
+                GameRecord.status == "formed",
                 GameRecord.record_date >= range_start,
                 GameRecord.record_date <= range_end,
             )
@@ -25442,41 +25450,6 @@ async def read_customers(
                         "wechat_id": wechat_id,
                         "first_contact_dt": reservation_dt,
                     }
-
-        snapshot_start_dt = datetime.combine(range_start, time.min)
-        snapshot_end_dt = datetime.combine(range_end + timedelta(days=1), time.min)
-        cancelled_contact_snapshots = session.exec(
-            select(CancelledGameContactSnapshot).where(
-                CancelledGameContactSnapshot.reservation_time >= snapshot_start_dt,
-                CancelledGameContactSnapshot.reservation_time < snapshot_end_dt,
-            )
-        ).all()
-        for snapshot in cancelled_contact_snapshots:
-            employee_name = _normalize_text(snapshot.employee_name)
-            source_store_name = _normalize_text(snapshot.store_name)
-            nickname = _normalize_text(snapshot.nickname)
-            wechat_id = _normalize_text(snapshot.wechat_id)
-            reservation_dt = snapshot.reservation_time
-
-            if not employee_name or not source_store_name or not nickname or not wechat_id:
-                continue
-            if _is_pull_placeholder_player(nickname, wechat_id):
-                continue
-            if contact_employee != "all" and employee_name != contact_employee:
-                continue
-            if contact_store_filter != "all" and source_store_name != contact_store_filter:
-                continue
-
-            key = (employee_name, source_store_name, wechat_id)
-            existing = contact_map.get(key)
-            if not existing or reservation_dt < existing["first_contact_dt"]:
-                contact_map[key] = {
-                    "employee_name": employee_name,
-                    "store_name": source_store_name,
-                    "nickname": nickname,
-                    "wechat_id": wechat_id,
-                    "first_contact_dt": reservation_dt,
-                }
 
         contact_items = sorted(
             contact_map.values(),
@@ -25893,9 +25866,11 @@ def _build_public_traffic_url(
     same_store_rate_store: str = "",
     success: str = "",
     error: str = "",
+    registrant: str = "",
 ) -> str:
     params = {
         "tab": "public_traffic",
+        "public_registrant": registrant,
         "public_date_filter": date_filter or "today",
         "public_start_date": start_date or "",
         "public_end_date": end_date or "",
@@ -26733,6 +26708,7 @@ async def delete_customer_complaint_record(record_id: int, store: str=Form(""),
 @app.post("/public-traffic-leads/add")
 async def add_public_traffic_lead(
         source_port: str = Form(...),
+        registrant: str = Form(""),
         wechat_id: str = Form(...),
         intended_store_names: Optional[List[str]] = Form(None),
         store: str = Form(""),
@@ -26740,12 +26716,18 @@ async def add_public_traffic_lead(
         public_start_date: str = Form(""),
         public_end_date: str = Form(""),
         public_source_port: str = Form("all"),
+        public_registrant: str = Form(""),
         public_same_store_rate_store: str = Form(""),
         session: Session = Depends(get_session),
         user: Optional[User] = Depends(get_current_user)
 ):
     if not user:
         return RedirectResponse(url="/login", status_code=303)
+
+    registrant = _normalize_text(registrant) or user.display_name
+    valid_registrants = set(session.exec(select(User.display_name)).all()) | {user.display_name}
+    if registrant not in valid_registrants:
+        raise HTTPException(status_code=400, detail="Invalid registrant")
 
     source_port = _normalize_text(source_port)
     wechat_id = _normalize_text(wechat_id)
@@ -26763,6 +26745,8 @@ async def add_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error="引流端口不合法"
             ),
             status_code=303
@@ -26777,6 +26761,8 @@ async def add_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error="微信号不能为空"
             ),
             status_code=303
@@ -26791,6 +26777,8 @@ async def add_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error=wechat_msg
             ),
             status_code=303
@@ -26811,6 +26799,8 @@ async def add_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error="该端口，该微信号顾客已登记过，请勿重复登记"
             ),
             status_code=303
@@ -26821,7 +26811,7 @@ async def add_public_traffic_lead(
         wechat_id=wechat_id,
         intended_store_names_json=json.dumps(intended_store_names, ensure_ascii=False) if intended_store_names else None,
         created_at=datetime.now(),
-        created_by=user.display_name
+        created_by=registrant
     ))
     session.commit()
 
@@ -26833,6 +26823,8 @@ async def add_public_traffic_lead(
             public_end_date,
             public_source_port,
             public_same_store_rate_store,
+
+            registrant=public_registrant,
             success="公域流量顾客登记成功"
         ),
         status_code=303
@@ -26850,6 +26842,7 @@ async def update_public_traffic_lead(
         public_start_date: str = Form(""),
         public_end_date: str = Form(""),
         public_source_port: str = Form("all"),
+        public_registrant: str = Form(""),
         public_same_store_rate_store: str = Form(""),
         session: Session = Depends(get_session),
         user: Optional[User] = Depends(get_current_user)
@@ -26867,6 +26860,8 @@ async def update_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error="公域流量顾客记录不存在"
             ),
             status_code=303
@@ -26888,6 +26883,8 @@ async def update_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error="引流端口不合法"
             ),
             status_code=303
@@ -26902,6 +26899,8 @@ async def update_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error="微信号不能为空"
             ),
             status_code=303
@@ -26920,6 +26919,8 @@ async def update_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error=wechat_msg
             ),
             status_code=303
@@ -26941,6 +26942,8 @@ async def update_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error="该端口，该微信号顾客已登记过，请勿重复登记"
             ),
             status_code=303
@@ -26963,6 +26966,8 @@ async def update_public_traffic_lead(
             public_end_date,
             public_source_port,
             public_same_store_rate_store,
+
+            registrant=public_registrant,
             success="公域流量顾客修改成功"
         ),
         status_code=303
@@ -26977,6 +26982,7 @@ async def delete_public_traffic_lead(
         public_start_date: str = Form(""),
         public_end_date: str = Form(""),
         public_source_port: str = Form("all"),
+        public_registrant: str = Form(""),
         public_same_store_rate_store: str = Form(""),
         session: Session = Depends(get_session),
         user: Optional[User] = Depends(get_current_user)
@@ -26994,6 +27000,8 @@ async def delete_public_traffic_lead(
                 public_end_date,
                 public_source_port,
                 public_same_store_rate_store,
+
+                registrant=public_registrant,
                 error="公域流量顾客记录不存在"
             ),
             status_code=303
@@ -27010,6 +27018,8 @@ async def delete_public_traffic_lead(
             public_end_date,
             public_source_port,
             public_same_store_rate_store,
+
+            registrant=public_registrant,
             success="公域流量顾客已删除"
         ),
         status_code=303
@@ -28226,6 +28236,24 @@ async def brand_blacklist_page(
     list_offset = max(0, int(list_offset or 0))
     list_limit = min(max(1, int(list_limit or LIST_PAGE_SIZE)), 1000)
 
+    # Search suggestions cover all records, including identities outside this page/filter.
+    restrictions = session.exec(select(CustomerRestriction)).all()
+    identities = set(session.exec(
+        select(BrandBlacklistEntry.nickname, BrandBlacklistEntry.wechat_id)
+    ).all())
+    for restriction in restrictions:
+        payload = complaint_rules.restriction_payload(restriction)
+        identities.add((payload.get("nickname"), payload.get("wechat_id")))
+        identities.add((payload.get("related_nickname"), payload.get("related_wechat_id")))
+    search_options = [
+        {"nickname": nickname, "wechat_id": wechat_id}
+        for nickname, wechat_id in sorted({
+            (_normalize_text(nickname), _normalize_text(wechat_id))
+            for nickname, wechat_id in identities
+            if _normalize_text(nickname) or _normalize_text(wechat_id)
+        }, key=lambda item: (item[0].casefold(), item[1].casefold()))
+    ]
+
     stmt = select(BrandBlacklistEntry)
 
     kw = (keyword or "").strip()
@@ -28253,9 +28281,9 @@ async def brand_blacklist_page(
                  "updated_at":r.updated_at,"created_by_name":r.created_by_name,
                  "updated_by_name":r.updated_by_name,"remaining":"永久限制（仅管理员可解除）" if r.is_active else "已撤销"}
                 for r in records]
-    for restriction in session.exec(select(CustomerRestriction)).all():
+    for restriction in restrictions:
         item=complaint_rules.restriction_payload(restriction)
-        if kw and not any(kw in str(item.get(k,"")) for k in ("nickname","wechat_id","reason","related_nickname","related_wechat_id")):
+        if kw and not any(kw.casefold() in str(item.get(k,"")).casefold() for k in ("nickname","wechat_id","reason","related_nickname","related_wechat_id")):
             continue
         if status_filter=="active" and not item["is_active"]:
             continue
@@ -28273,6 +28301,7 @@ async def brand_blacklist_page(
         "record_list": page_records,
         "deposit_exempt_wechat_keys": sorted(_deposit_exempt_wechat_keys(session)),
         "keyword": keyword,
+        "search_options": search_options,
         "status_filter": status_filter,
         "list_offset": list_offset,
         "list_page_size": LIST_PAGE_SIZE,
@@ -29445,6 +29474,7 @@ async def daily_store_work_page(
         request: Request,
         work_date: Optional[str] = None,
         store: str = "",
+        shift_type: str = "",
         session: Session = Depends(get_session),
         user: Optional[User] = Depends(get_current_user)
 ):
@@ -29463,23 +29493,35 @@ async def daily_store_work_page(
     if selected_store and selected_store not in store_options:
         selected_store = ""
 
-    day_start, day_end = _day_start_end(target_date)
+    daily_work.materialize(session, max(date.today(), target_date))
+    session.commit()
     items = []
     if user.role == "admin" or store_options:
         stmt = select(DailyStoreWorkItem).where(
-            DailyStoreWorkItem.assigned_at >= day_start,
-            DailyStoreWorkItem.assigned_at < day_end,
+            DailyStoreWorkItem.work_date == target_date,
+            DailyStoreWorkItem.is_deleted == False,
         )
         if selected_store:
             stmt = stmt.where(DailyStoreWorkItem.store_name == selected_store)
         elif user.role != "admin":
             stmt = stmt.where(DailyStoreWorkItem.store_name.in_(store_options))
 
+        if shift_type:
+            stmt = stmt.where(DailyStoreWorkItem.shift_type == shift_type)
+        if user.role != "admin":
+            employee_shift = _get_shift_type_for_employee_on_date(session, user.display_name, target_date)
+            stmt = stmt.where(or_(DailyStoreWorkItem.shift_type == "", DailyStoreWorkItem.shift_type == employee_shift))
         items = session.exec(
             stmt.order_by(DailyStoreWorkItem.assigned_at.desc(), DailyStoreWorkItem.id.desc())
         ).all()
 
     work_cards = [_daily_store_work_payload(item) for item in items]
+    own_completed_ids = set(session.exec(select(DailyStoreWorkCompletion.item_id).where(
+        DailyStoreWorkCompletion.user_id == user.id,
+        DailyStoreWorkCompletion.item_id.in_([item.id for item in items]),
+    )).all()) if items else set()
+    for card in work_cards:
+        card["completed_by_me"] = card["id"] in own_completed_ids
 
     return templates.TemplateResponse("daily_store_work.html", {
         "request": request,
@@ -29490,6 +29532,11 @@ async def daily_store_work_page(
         "store_options": store_options,
         "all_store_options": active_store_names,
         "work_items": work_cards,
+        "selected_shift": shift_type,
+        "work_shift_options": [(key, label) for key, label in SHIFT_OPTIONS if key not in {"off", SHIFT_TYPE_PUBLIC_REST}],
+        "work_rules": session.exec(select(DailyStoreWorkRule).where(DailyStoreWorkRule.is_deleted == False).order_by(DailyStoreWorkRule.id.desc())).all() if user.role == "admin" else [],
+        "shift_labels": SHIFT_LABEL_MAP,
+
         "current_user": user,
     })
 
@@ -29500,6 +29547,9 @@ async def add_daily_store_work(
         store_filter: str = Form(""),
         store_names: Optional[List[str]] = Form(None),
         content: str = Form(""),
+        shift_type: str = Form(""),
+        shift_types: Optional[List[str]] = Form(None),
+        recurrence: str = Form("once"),
         session: Session = Depends(get_session),
         user: Optional[User] = Depends(get_current_user)
 ):
@@ -29522,25 +29572,30 @@ async def add_daily_store_work(
     if not clean_content:
         return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="工作内容不能为空"), status_code=303)
 
+    selected_shifts = list(dict.fromkeys(shift_types or ([shift_type] if shift_type else [])))
+    if not selected_shifts or any(value not in {"early", "mid", "bigmid", "night1", "night2"} for value in selected_shifts) or recurrence not in {"once", "month", "ongoing"}:
+        return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="请选择有效班次和派发方式"), status_code=303)
     now = datetime.now()
     for store_name in clean_store_names:
-        session.add(DailyStoreWorkItem(
-            store_name=store_name,
-            content=clean_content,
-            status=DAILY_WORK_STATUS_PENDING,
-            assigned_by_user_id=user.id,
-            assigned_by_name=user.display_name,
-            assigned_at=now,
-            completed_by_user_id=None,
-            completed_by_name=None,
-            completed_at=None,
-            created_at=now,
-            updated_at=now,
-        ))
+        for selected_shift in selected_shifts:
+            if recurrence == "once":
+                session.add(DailyStoreWorkItem(
+                    store_name=store_name, content=clean_content, shift_type=selected_shift,
+                    work_date=target_date, assigned_by_user_id=user.id,
+                    assigned_by_name=user.display_name, assigned_at=datetime.combine(target_date, now.time()),
+                ))
+            else:
+                end_date = date(target_date.year, target_date.month, calendar.monthrange(target_date.year, target_date.month)[1]) if recurrence == "month" else None
+                rule = DailyStoreWorkRule(store_name=store_name, shift_type=selected_shift,
+                    content=clean_content, start_date=target_date, end_date=end_date,
+                    assigned_by_user_id=user.id, assigned_by_name=user.display_name)
+                session.add(rule)
+                session.flush()
+                daily_work.materialize(session, end_date or max(date.today(), target_date), {rule.id})
     session.commit()
 
     return RedirectResponse(
-        url=_build_daily_store_work_url(target_date, store_filter, success="工作已派发"),
+        url=_build_daily_store_work_url(target_date, store_filter, success=(f"常态工作已发布，共 {len(clean_store_names) * len(selected_shifts)} 条门店班次规则" if recurrence != "once" else "工作已派发")) + ("#dailyWorkRules" if recurrence != "once" else ""),
         status_code=303
     )
 
@@ -29557,21 +29612,13 @@ async def complete_daily_store_work(
         return RedirectResponse(url="/login?error=请先登录", status_code=303)
     target_date = _parse_query_date(work_date, date.today())
 
+    _begin_immediate_write(session)
     item = session.get(DailyStoreWorkItem, item_id)
-    if not item:
+    if not item or item.is_deleted:
         return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="工作不存在"), status_code=303)
     if user.role == "admin" or not _user_can_access_daily_work_item(session, user, item):
         return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="无权限完成该工作"), status_code=303)
-    if item.status != DAILY_WORK_STATUS_PENDING:
-        return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter), status_code=303)
-
-    now = datetime.now()
-    item.status = DAILY_WORK_STATUS_COMPLETED
-    item.completed_by_user_id = user.id
-    item.completed_by_name = user.display_name
-    item.completed_at = now
-    item.updated_at = now
-    session.add(item)
+    daily_work.complete(session, item, user)
     session.commit()
 
     return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, success="工作已完成"), status_code=303)
@@ -29589,22 +29636,17 @@ async def reopen_daily_store_work(
         return RedirectResponse(url="/login?error=请先登录", status_code=303)
     target_date = _parse_query_date(work_date, date.today())
 
+    _begin_immediate_write(session)
     item = session.get(DailyStoreWorkItem, item_id)
-    if not item:
+    if not item or item.is_deleted:
         return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="工作不存在"), status_code=303)
     if not _user_can_access_daily_work_item(session, user, item):
         return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="无权限撤回该工作"), status_code=303)
 
-    now = datetime.now()
-    item.status = DAILY_WORK_STATUS_PENDING
-    item.completed_by_user_id = None
-    item.completed_by_name = None
-    item.completed_at = None
-    item.updated_at = now
-    session.add(item)
+    daily_work.retract(session, item, None if user.role == "admin" else user.id)
     session.commit()
 
-    return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, success="工作已撤回为待完成"), status_code=303)
+    return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, success="已撤回所有完成登记" if user.role == "admin" else "我的完成登记已撤回，其他店长的登记保留"), status_code=303)
 
 
 @app.post("/daily-store-work/{item_id}/update")
@@ -29613,6 +29655,7 @@ async def update_daily_store_work(
         work_date: str = Form(""),
         store_filter: str = Form(""),
         content: str = Form(""),
+        shift_type: str = Form(""),
         session: Session = Depends(get_session),
         user: Optional[User] = Depends(get_current_user)
 ):
@@ -29622,13 +29665,21 @@ async def update_daily_store_work(
     if user.role != "admin":
         return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="无权限编辑工作"), status_code=303)
 
+    _begin_immediate_write(session)
     item = session.get(DailyStoreWorkItem, item_id)
-    if not item:
+    if not item or item.is_deleted:
         return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="工作不存在"), status_code=303)
     clean_content = _normalize_text(content)
     if not clean_content:
         return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="工作内容不能为空"), status_code=303)
 
+    if shift_type not in {"", "early", "mid", "bigmid", "night1", "night2"}:
+        return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, error="无效班次"), status_code=303)
+    rule = session.get(DailyStoreWorkRule, item.rule_id) if item.rule_id else None
+    if rule and not rule.is_deleted and not shift_type:
+        raise HTTPException(status_code=400, detail="常态工作请选择具体班次")
+    item.shift_type = shift_type
+    daily_work.retract(session, item)
     now = datetime.now()
     item.content = clean_content
     item.status = DAILY_WORK_STATUS_PENDING
@@ -29637,6 +29688,8 @@ async def update_daily_store_work(
     item.completed_at = None
     item.updated_at = now
     session.add(item)
+    if rule and not rule.is_deleted:
+        daily_work.update_rule_details(session, rule, clean_content, shift_type)
     session.commit()
 
     return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, success="工作已更新并重置为待完成"), status_code=303)
@@ -29658,10 +29711,44 @@ async def delete_daily_store_work(
 
     item = session.get(DailyStoreWorkItem, item_id)
     if item:
-        session.delete(item)
+        item.is_deleted = True
+        session.add(item)
         session.commit()
 
     return RedirectResponse(url=_build_daily_store_work_url(target_date, store_filter, success="工作已删除"), status_code=303)
+
+
+@app.post("/daily-store-work/rules/{rule_id}/{action}")
+async def manage_daily_work_rule(
+        rule_id: int, action: str, content: str = Form(""), shift_type: str = Form(""),
+        work_date: str = Form(""), store_filter: str = Form(""),
+        session: Session = Depends(get_session), user: Optional[User] = Depends(get_current_user)):
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="无权限管理常态工作")
+    _begin_immediate_write(session)
+    rule = session.get(DailyStoreWorkRule, rule_id)
+    if not rule or rule.is_deleted:
+        raise HTTPException(status_code=404, detail="常态工作不存在")
+    daily_work.materialize(session, date.today(), {rule.id})
+    if action == "update":
+        if not content.strip() or shift_type not in {"early", "mid", "bigmid", "night1", "night2"}:
+            raise HTTPException(status_code=400, detail="请填写工作内容并选择有效班次")
+        daily_work.update_rule_details(session, rule, content.strip(), shift_type)
+    elif action in {"stop", "delete"}:
+        rule.is_active = False
+        rule.is_deleted = action == "delete"
+    else:
+        raise HTTPException(status_code=400, detail="无效操作")
+    rule.updated_at = datetime.now()
+    session.add(rule)
+    if action != "update":
+        daily_work.revise_pending(session, rule, date.today())
+    session.commit()
+    return RedirectResponse(url=_build_daily_store_work_url(
+        _parse_query_date(work_date, date.today()), store_filter,
+        success="常态工作已更新，历史及已完成记录保留"), status_code=303)
 
 
 # ===================== 常见问题如何处理 页面 =====================
@@ -31056,6 +31143,9 @@ async def api_admin_rooms_by_store(
         }
         for r in rooms
     ]
+
+from collaboration import register_collaboration
+register_collaboration(app, globals())
 
 if __name__ == "__main__":
     import uvicorn

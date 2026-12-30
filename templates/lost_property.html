@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}遗失物品登记{% endblock %}
+{% block breadcrumb %}<i class="bi bi-people"></i> 门店信息协作 / 遗失物品登记{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap gap-3 align-items-end mb-3">
+    <form method="get"><label class="form-label fw-bold" for="lost-store">选择门店</label><div class="d-flex gap-2"><select class="form-select" name="store" id="lost-store">{% for store in store_options %}<option {% if store == current_store %}selected{% endif %}>{{ store }}</option>{% endfor %}</select><button class="btn btn-outline-primary text-nowrap">筛选</button></div></form>
+    {% if current_store %}<button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#addLostProperty"><i class="bi bi-plus-circle me-1"></i>新增遗失物品登记</button>{% endif %}
+</div>
+<h4 class="fw-bold mb-3"><i class="bi bi-box-seam me-2"></i>遗失物品登记</h4>
+{% for key, color in [('error', 'danger'), ('success', 'success')] %}{% if request.query_params.get(key) %}<div class="alert alert-{{ color }}">{{ request.query_params.get(key) }}</div>{% endif %}{% endfor %}
+<div class="table-responsive bg-white rounded border"><table class="table align-middle mb-0"><thead class="table-light"><tr><th>遗失人 / 包间</th><th>登记时间 / 登记人</th><th>遗失物品</th><th>存放位置</th><th>当前物品状态</th><th>操作记录</th></tr></thead><tbody>
+{% for record in records %}<tr>
+<td style="min-width:180px">{{ record.owner_name or '当前为物品主动登记，暂无人认领' }}<div class="text-muted small mt-1">包间：{{ record.room_name or '未填写' }}</div></td>
+<td class="text-nowrap">{{ record.registered_on }}<div class="text-muted small">{{ record.registered_by_name }}</div></td>
+<td style="min-width:150px;max-width:260px;white-space:pre-wrap;overflow-wrap:anywhere">{{ record.item_description }}</td>
+<td style="min-width:130px;max-width:240px;white-space:pre-wrap;overflow-wrap:anywhere">{{ record.storage_location }}</td>
+<td style="min-width:210px"><div class="fw-bold mb-2">{{ record.status }}</div><form method="post" action="/lost-property/{{ record.id }}/status"><input type="hidden" name="version" value="{{ record.version }}"><select name="status" class="form-select form-select-sm mb-2" aria-label="修改物品状态">{% for status in statuses %}<option {% if record.status == status %}selected{% endif %}>{{ status }}</option>{% endfor %}</select><button class="btn btn-sm btn-outline-primary">保存状态</button></form></td>
+<td style="min-width:200px"><details><summary class="text-primary" style="cursor:pointer">查看记录（{{ logs[record.id]|length }}）</summary>{% for log in logs[record.id] %}<div class="small border-bottom py-2"><div class="text-muted">{{ log.operated_at.strftime('%Y-%m-%d %H:%M:%S') }}</div>{{ log.operator_name }}{% if log.old_status %}将状态由“{{ log.old_status }}”修改为“{{ log.new_status }}”{% else %}登记物品，初始状态为“{{ log.new_status }}”{% endif %}</div>{% endfor %}</details></td>
+</tr>{% else %}<tr><td colspan="6" class="text-center text-muted py-5">当前门店暂无遗失物品登记</td></tr>{% endfor %}
+</tbody></table></div>
+<div class="d-flex gap-3 mt-3">{% if page > 1 %}<a href="?store={{ current_store|urlencode }}&page={{ page - 1 }}">上一页</a>{% endif %}{% if has_more %}<a href="?store={{ current_store|urlencode }}&page={{ page + 1 }}">下一页</a>{% endif %}</div>
+<div class="modal fade" id="addLostProperty" tabindex="-1" aria-hidden="true"><div class="modal-dialog modal-lg"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">新增遗失物品登记 · {{ current_store }}</h5><button class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button></div>
+<form method="post" action="/lost-property/add"><div class="modal-body"><input type="hidden" name="store_name" value="{{ current_store }}"><div class="row g-3">
+<div class="col-md-6"><label class="form-label" for="lost-owner">遗失人（选填）</label><input id="lost-owner" name="owner_name" maxlength="100" class="form-control"><div class="form-text">未填写表示物品主动登记，暂无人认领。</div></div>
+<div class="col-md-6"><label class="form-label" for="lost-room">遗失包间（选填）</label><select id="lost-room" name="room_name" class="form-select"><option value="">未填写</option>{% for room in rooms %}<option>{{ room }}</option>{% endfor %}</select></div>
+<div class="col-md-6"><label class="form-label" for="lost-date">登记时间</label><input id="lost-date" type="date" name="registered_on" value="{{ today }}" class="form-control" required></div>
+<div class="col-md-6"><label class="form-label">登记人</label><div class="form-control bg-light">{{ current_user.display_name }}</div></div>
+<div class="col-12"><label class="form-label" for="lost-item">遗失物品</label><textarea id="lost-item" name="item_description" maxlength="2000" rows="2" class="form-control" required></textarea></div>
+<div class="col-12"><label class="form-label" for="lost-location">存放位置</label><input id="lost-location" name="storage_location" maxlength="500" class="form-control" required></div>
+<div class="col-12"><label class="form-label" for="lost-status">当前物品状态</label><select id="lost-status" name="status" class="form-select">{% for status in statuses %}<option>{{ status }}</option>{% endfor %}</select></div>
+</div></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button><button class="btn btn-primary">保存登记</button></div></form></div></div></div>
+{% endblock %}

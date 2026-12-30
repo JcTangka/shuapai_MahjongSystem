@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}信息同步{% endblock %}
+{% block breadcrumb %}<i class="bi bi-people"></i> 门店信息协作 / 信息同步{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3"><h4 class="fw-bold mb-0"><i class="bi bi-megaphone me-2"></i>信息同步</h4><span class="text-muted">发布后通知所有启用的店长账号</span></div>
+{% if pending %}<div class="alert alert-warning">有同步内容待确认，请先<a href="{{ pending.url }}">查看并确认</a>后继续使用系统。</div>{% endif %}
+<div class="card mb-4"><div class="card-body">
+<form method="post" action="/information-sync/publish">
+    <label for="sync-content" class="form-label fw-bold">发布同步内容</label>
+    <textarea name="content" id="sync-content" class="form-control mb-3" rows="4" maxlength="20000" required placeholder="填写需要同步给所有店长的文本内容" {% if pending %}disabled{% endif %}></textarea>
+    <button class="btn btn-primary" {% if pending %}disabled{% endif %}><i class="bi bi-send me-1"></i>发布信息同步</button>
+</form></div></div>
+{% for post in posts %}
+{% set receipt = receipt_map.get(post.id) %}
+<div class="card mb-3"><div class="card-body">
+    <div class="d-flex justify-content-between gap-2 mb-2"><span class="text-muted small">{{ post.author_name }} · {{ post.created_at.strftime('%Y-%m-%d %H:%M') }}</span>
+        {% if receipt %}<span class="badge {{ 'bg-success' if receipt.acknowledged_at else 'bg-warning text-dark' }}">{{ '已知晓' if receipt.acknowledged_at else '待确认' }}</span>{% endif %}</div>
+    <div style="white-space:pre-wrap;overflow-wrap:anywhere">{{ post.content[:200] }}{% if post.content|length > 200 %}…{% endif %}</div>
+    <a href="/information-sync/{{ post.id }}" class="btn btn-outline-primary btn-sm mt-3">查看全文{% if receipt and not receipt.acknowledged_at %}并确认{% endif %}</a>
+    {% if post.updated_at %}<div class="small text-muted mt-2">{{ post.updated_by }} 更新于 {{ post.updated_at.strftime('%Y-%m-%d %H:%M') }}，更新后需重新确认。</div>{% endif %}
+    {% if current_user.role == 'admin' or post.author_id == current_user.id %}
+    <div class="d-flex gap-2 mt-2">
+        <a class="btn btn-outline-secondary btn-sm" href="/information-sync/{{ post.id }}?edit=1"><i class="bi bi-pencil-square me-1"></i>编辑</a>
+        <form method="post" action="/information-sync/{{ post.id }}/delete" onsubmit="return confirm('确认删除这条同步信息？删除后将取消该条待确认提醒。');"><input type="hidden" name="revision" value="{{ post.revision }}"><button class="btn btn-outline-danger btn-sm"><i class="bi bi-trash me-1"></i>删除</button></form>
+    </div>
+    {% endif %}
+</div></div>
+{% else %}<div class="text-center text-muted py-5">暂无信息同步内容</div>{% endfor %}
+<div class="d-flex gap-3">{% if page > 1 %}<a href="?page={{ page - 1 }}">上一页</a>{% endif %}{% if has_more %}<a href="?page={{ page + 1 }}">下一页</a>{% endif %}</div>
+{% endblock %}

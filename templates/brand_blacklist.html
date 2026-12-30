@@ -2,6 +2,23 @@
 
 {% block title %}品牌黑名单 - 耍牌系统{% endblock %}
 
+{% block head_extra %}
+<style>
+.brand-search-wrapper { position: relative; }
+.brand-search-suggestions {
+    position: absolute; top: 100%; left: 0; right: 0; z-index: 1080;
+    max-height: 220px; overflow-y: auto; background: #fff; color: #212529;
+    border: 1px solid rgba(0,0,0,.15); border-radius: .375rem;
+    box-shadow: 0 .5rem 1rem rgba(0,0,0,.15);
+}
+.brand-search-item { padding: .5rem .75rem; cursor: pointer; border-bottom: 1px solid #f1f3f5; }
+.brand-search-item:last-child { border-bottom: 0; }
+.brand-search-item:hover, .brand-search-item[aria-selected="true"] { background: #f8f9fa; }
+.brand-search-name { font-weight: 700; overflow-wrap: anywhere; }
+.brand-search-meta { color: #6c757d; font-size: .875rem; overflow-wrap: anywhere; }
+</style>
+{% endblock %}
+
 {% block breadcrumb %}
 <i class="bi bi-house-door"></i> 首页 <span class="mx-2">/</span> 品牌黑名单
 {% endblock %}
@@ -25,8 +42,11 @@
 <form class="card shadow-sm border-0 mb-4">
     <div class="card-body row g-3 align-items-end">
         <div class="col-md-5">
-            <label class="form-label fw-bold">关键词</label>
-            <input type="text" class="form-control" name="keyword" value="{{ keyword }}" placeholder="昵称 / 微信号 / 理由">
+            <label class="form-label fw-bold" for="brandBlacklistKeyword">关键词</label>
+            <div class="brand-search-wrapper">
+                <input type="text" class="form-control" id="brandBlacklistKeyword" name="keyword" value="{{ keyword }}" placeholder="昵称 / 微信号 / 理由" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="brandBlacklistSearchOptions">
+                <div id="brandBlacklistSearchOptions" class="brand-search-suggestions" role="listbox" aria-label="顾客候选" hidden></div>
+            </div>
         </div>
         <div class="col-md-3">
             <label class="form-label fw-bold">状态</label>
@@ -193,6 +213,80 @@
 </div>
 {% endif %}
 <script>
+
+function setupBrandBlacklistSearch() {
+    const input = document.getElementById('brandBlacklistKeyword');
+    const list = document.getElementById('brandBlacklistSearchOptions');
+    const customers = {{ search_options | tojson }};
+    let matches = [];
+    let activeIndex = -1;
+    function close() {
+        list.hidden = true;
+        input.setAttribute('aria-expanded', 'false');
+        input.removeAttribute('aria-activedescendant');
+        activeIndex = -1;
+    }
+    function choose(index) {
+        const customer = matches[index];
+        if (!customer) return;
+        input.value = customer.wechat_id || customer.nickname;
+        close();
+        input.focus();
+    }
+    function render() {
+        const keyword = input.value.trim().toLowerCase();
+        list.replaceChildren();
+        activeIndex = -1;
+        input.removeAttribute('aria-activedescendant');
+        matches = keyword ? customers.filter(customer =>
+            customer.nickname.toLowerCase().includes(keyword) || customer.wechat_id.toLowerCase().includes(keyword)
+        ) : [];
+        matches.forEach((customer, index) => {
+            const row = document.createElement('div');
+            row.className = 'brand-search-item';
+            row.id = `brand-search-option-${index}`;
+            row.setAttribute('role', 'option');
+            row.setAttribute('aria-selected', 'false');
+            const name = document.createElement('div');
+            name.className = 'brand-search-name';
+            name.textContent = customer.nickname || customer.wechat_id;
+            const meta = document.createElement('div');
+            meta.className = 'brand-search-meta';
+            meta.textContent = customer.wechat_id;
+            row.append(name, meta);
+            row.addEventListener('mousedown', event => event.preventDefault());
+            row.addEventListener('click', () => choose(index));
+            list.appendChild(row);
+        });
+        list.hidden = matches.length === 0;
+        input.setAttribute('aria-expanded', String(matches.length > 0));
+    }
+    input.addEventListener('input', render);
+    input.addEventListener('focus', render);
+    input.addEventListener('blur', close);
+    input.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { close(); return; }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            if (list.hidden) render();
+            if (!matches.length) return;
+            activeIndex = event.key === 'ArrowDown' ? (activeIndex + 1) % matches.length
+                : (activeIndex <= 0 ? matches.length - 1 : activeIndex - 1);
+            Array.from(list.children).forEach((row, index) => row.setAttribute('aria-selected', String(index === activeIndex)));
+            const row = list.children[activeIndex];
+            input.setAttribute('aria-activedescendant', row.id);
+            row.scrollIntoView({block: 'nearest'});
+        } else if (event.key === 'Enter' && !list.hidden && activeIndex >= 0) {
+            event.preventDefault();
+            choose(activeIndex);
+        }
+    });
+    document.addEventListener('click', event => {
+        if (!input.parentElement.contains(event.target)) close();
+    });
+}
+document.addEventListener('DOMContentLoaded', setupBrandBlacklistSearch);
+
 let brandBlacklistInfiniteObserver = null;
 let brandBlacklistLoadingMore = false;
 

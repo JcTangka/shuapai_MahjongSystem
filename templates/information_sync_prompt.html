@@ -1,0 +1,42 @@
+<dialog id="informationSyncPrompt" aria-labelledby="informationSyncPromptTitle" style="border:0;border-radius:12px;padding:28px;max-width:460px;width:90%;box-shadow:0 12px 48px #0004">
+    <h5 id="informationSyncPromptTitle"><i class="bi bi-megaphone me-2"></i>有新增同步内容，请点击查看</h5>
+    <p class="text-muted mt-3">请阅读同步内容，并点击“我已阅读 / 我已知晓”后继续使用系统。</p>
+    <a id="informationSyncPromptLink" class="btn btn-primary w-100" href="/information-sync">查看同步内容</a>
+</dialog>
+<style>#informationSyncPrompt::backdrop { background: rgba(0,0,0,.55); }</style>
+<script>
+(() => {
+    const dialog = document.getElementById('informationSyncPrompt');
+    const link = document.getElementById('informationSyncPromptLink');
+    dialog.addEventListener('cancel', event => event.preventDefault());
+    function showPending(pending) {
+        if (!pending) { if (dialog.open) dialog.close(); return; }
+        const url = '/information-sync/' + Number(pending.post_id);
+        const rendered = document.getElementById('informationSyncVersion');
+        if (location.pathname === url && rendered && Number(rendered.dataset.revision) >= Number(pending.revision || 1)) {
+            if (dialog.open) dialog.close(); return;
+        }
+        document.getElementById('informationSyncPromptTitle').textContent = Number(pending.revision || 1) > 1
+            ? '同步内容已更新，请重新查看并确认' : '有新增同步内容，请点击查看';
+        link.href = url;
+        if (!dialog.open) dialog.showModal();
+    }
+    showPending({{ request.state.information_sync_pending | default(none) | tojson }});
+    // One persistent connection per tab; the server rechecks durable unread state every second.
+    const events = new EventSource('/information-sync/events');
+    events.onmessage = event => { showPending(JSON.parse(event.data)); };
+    events.addEventListener('expired', () => { events.close(); location.assign('/login'); });
+    window.addEventListener('pagehide', () => events.close());
+    window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+    // Blocked AJAX actions must also surface the mandatory confirmation immediately.
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+        const response = await originalFetch(...args);
+        if (response.status === 423) {
+            const body = await response.clone().json().catch(() => null);
+            if (body?.information_sync_required) showPending(body.information_sync_required);
+        }
+        return response;
+    };
+})();
+</script>

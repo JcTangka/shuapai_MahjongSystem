@@ -572,6 +572,16 @@
                 </select>
             </div>
 
+            <div class="col-lg-2 col-md-6">
+                <label class="form-label fw-bold text-secondary">登记人</label>
+                <select class="form-select" name="public_registrant">
+                    <option value="">全部</option>
+                    <option value="__unregistered__" {% if public_registrant == '__unregistered__' %}selected{% endif %}>未记录登记人</option>
+                    {% for name in public_filter_registrant_names %}
+                    <option value="{{ name }}" {% if public_registrant == name %}selected{% endif %}>{{ name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
             <div class="col-lg-3 col-md-6 public-custom-date d-none">
                 <label class="form-label fw-bold text-secondary">开始日期</label>
                 <input type="date" class="form-control" name="public_start_date" value="{{ public_start_date or '' }}">
@@ -630,6 +640,7 @@
                         <input type="hidden" name="public_start_date" value="{{ public_start_date or '' }}">
                         <input type="hidden" name="public_end_date" value="{{ public_end_date or '' }}">
                         <input type="hidden" name="public_source_port" value="{{ public_source_port or 'all' }}">
+                <input type="hidden" name="public_registrant" value="{{ public_registrant or '' }}">
                         <select class="form-select form-select-sm" name="public_same_store_rate_store" onchange="this.form.submit()">
                             {% for store_name in store_list %}
                             <option value="{{ store_name }}" {% if public_same_store_rate_store == store_name %}selected{% endif %}>{{ store_name }}</option>
@@ -653,7 +664,7 @@
                 <tr>
                     <th>录入日期</th>
                     <th>引流端口</th>
-                    <th>微信号</th>
+                    <th>登记人</th><th>微信号</th>
                     <th>意向门店</th>
                     <th>是否转化</th>
                     <th>转化门店</th>
@@ -670,6 +681,7 @@
                             {{ lead.source_port }}
                         </span>
                     </td>
+                    <td>{{ lead.registrant or '-' }}</td>
                     <td class="fw-bold {% if lead_is_exempt %}deposit-exempt-mark{% endif %}">{{ lead.wechat_id }}{% if lead_is_exempt %} · 免押{% endif %}</td>
                     <td>{{ lead.intended_store_label }}</td>
                     <td>
@@ -700,6 +712,7 @@
                                 <input type="hidden" name="public_start_date" value="{{ public_start_date or '' }}">
                                 <input type="hidden" name="public_end_date" value="{{ public_end_date or '' }}">
                                 <input type="hidden" name="public_source_port" value="{{ public_source_port or 'all' }}">
+                <input type="hidden" name="public_registrant" value="{{ public_registrant or '' }}">
                                 <input type="hidden" name="public_same_store_rate_store" value="{{ public_same_store_rate_store or current_store }}">
                                 <button type="submit" class="btn btn-sm btn-outline-danger">
                                     <i class="bi bi-trash me-1"></i>删除
@@ -710,7 +723,7 @@
                 </tr>
                 {% else %}
                 <tr>
-                    <td colspan="7" class="text-muted py-5">
+                    <td colspan="8" class="text-muted py-5">
                         <i class="bi bi-broadcast-pin fs-1 d-block mb-3"></i>
                         当前日期范围暂无公域流量顾客。
                     </td>
@@ -1330,9 +1343,18 @@
                 <input type="hidden" name="public_start_date" value="{{ public_start_date or '' }}">
                 <input type="hidden" name="public_end_date" value="{{ public_end_date or '' }}">
                 <input type="hidden" name="public_source_port" value="{{ public_source_port or 'all' }}">
+                <input type="hidden" name="public_registrant" value="{{ public_registrant or '' }}">
                 <input type="hidden" name="public_same_store_rate_store" value="{{ public_same_store_rate_store or current_store }}">
 
                 <div class="modal-body">
+                    <div class="mb-3">
+                        <label class="form-label fw-bold">登记人</label>
+                        <select name="registrant" class="form-select" required>
+                            {% for name in public_registrant_names %}
+                            <option value="{{ name }}" {% if name == current_user.display_name %}selected{% endif %}>{{ name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
                     <div class="mb-3">
                         <label class="form-label fw-bold">选择引流端口</label>
                         <select class="form-select" name="source_port" required>
@@ -1381,6 +1403,7 @@
                 <input type="hidden" name="public_start_date" value="{{ public_start_date or '' }}">
                 <input type="hidden" name="public_end_date" value="{{ public_end_date or '' }}">
                 <input type="hidden" name="public_source_port" value="{{ public_source_port or 'all' }}">
+                <input type="hidden" name="public_registrant" value="{{ public_registrant or '' }}">
                 <input type="hidden" name="public_same_store_rate_store" value="{{ public_same_store_rate_store or current_store }}">
 
                 <div class="modal-body">

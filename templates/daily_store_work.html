@@ -1,4 +1,8 @@
 {% extends "base.html" %}
+{% set work_shift_options = work_shift_options | default([
+    ('early', '早班'), ('mid', '中班'), ('bigmid', '大中班'),
+    ('night1', '晚1班'), ('night2', '晚2班')
+], true) %}
 
 {% block title %}当天门店工作内容{% endblock %}
 
@@ -10,7 +14,7 @@
 <div class="d-flex justify-content-between align-items-center mb-3">
     <div>
         <h4 class="fw-bold mb-1">当天门店工作内容</h4>
-        <div class="text-muted small">按派发时间和门店查看当日工作</div>
+        <div class="text-muted small">按执行日期、门店和班次查看当日工作</div>
     </div>
     {% if current_user.role == 'admin' %}
     <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#assignWorkModal">
@@ -40,6 +44,13 @@
         <div class="form-text text-danger">当天没有开始带店记录，暂无可筛选门店。</div>
         {% endif %}
     </div>
+    <div class="col-md-3">
+        <label class="form-label fw-bold">工作所属班次</label>
+        <select name="shift_type" class="form-select">
+            <option value="">全部班次</option>
+            {% for value, label in work_shift_options %}<option value="{{ value }}" {% if selected_shift == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+    </div>
     <div class="col-md-2">
         <button type="submit" class="btn btn-primary w-100">
             <i class="bi bi-search me-1"></i>筛选
@@ -58,12 +69,12 @@
             <tr>
                 <th style="width:70px;">序号</th>
                 <th style="min-width:160px;">工作所属门店</th>
-                <th>工作内容</th>
+                <th>所属班次</th><th>工作内容</th>
                 <th style="width:110px;">工作状态</th>
                 <th style="width:120px;">派发人</th>
                 <th style="width:170px;">派发时间</th>
+                <th style="min-width:120px;">完成人</th>
                 {% if current_user.role == 'admin' %}
-                <th style="width:120px;">完成人</th>
                 <th style="width:230px;">操作</th>
                 {% else %}
                 <th style="width:150px;">操作</th>
@@ -75,6 +86,7 @@
             <tr>
                 <td class="fw-bold text-muted">{{ loop.index }}</td>
                 <td>{{ item.store_name }}</td>
+                <td>{{ item.shift_label }}{% if item.rule_id %}<div class="small text-muted">常态工作</div>{% endif %}</td>
                 <td style="white-space: pre-line;">{{ item.content }}</td>
                 <td>
                     {% if item.status == 'completed' %}
@@ -85,8 +97,8 @@
                 </td>
                 <td>{{ item.assigned_by_name }}</td>
                 <td>{{ item.assigned_at_str }}</td>
-                {% if current_user.role == 'admin' %}
                 <td>{{ item.completed_by_name or '-' }}</td>
+                {% if current_user.role == 'admin' %}
                 <td>
                     <div class="d-flex flex-wrap gap-1">
                         {% if item.status == 'completed' %}
@@ -101,11 +113,11 @@
                                 data-bs-toggle="modal"
                                 data-bs-target="#editWorkModal"
                                 data-id="{{ item.id }}"
-                                data-content="{{ item.content|e }}">
+                                data-shift="{{ item.shift_type }}" data-content="{{ item.content|e }}">
                             编辑
                         </button>
                         <form method="post" action="/daily-store-work/{{ item.id }}/delete" class="mb-0"
-                              onsubmit="return confirm('确定硬删除这条工作内容吗？');">
+                              onsubmit="return confirm('确定删除这条工作内容吗？');">
                             <input type="hidden" name="work_date" value="{{ work_date }}">
                             <input type="hidden" name="store_filter" value="{{ selected_store }}">
                             <button type="submit" class="btn btn-sm btn-outline-danger">删除</button>
@@ -114,17 +126,17 @@
                 </td>
                 {% else %}
                 <td>
-                    {% if item.status == 'completed' %}
+                    {% if item.completed_by_me %}
                     <form method="post" action="/daily-store-work/{{ item.id }}/reopen" class="mb-0">
                         <input type="hidden" name="work_date" value="{{ work_date }}">
                         <input type="hidden" name="store_filter" value="{{ selected_store }}">
-                        <button type="submit" class="btn btn-sm btn-outline-warning">撤回</button>
+                        <button type="submit" class="btn btn-sm btn-outline-warning">撤回我的完成</button>
                     </form>
                     {% else %}
                     <form method="post" action="/daily-store-work/{{ item.id }}/complete" class="mb-0">
                         <input type="hidden" name="work_date" value="{{ work_date }}">
                         <input type="hidden" name="store_filter" value="{{ selected_store }}">
-                        <button type="submit" class="btn btn-sm btn-success">完成</button>
+                        <button type="submit" class="btn btn-sm btn-success">登记我已完成</button>
                     </form>
                     {% endif %}
                 </td>
@@ -132,7 +144,7 @@
             </tr>
             {% else %}
             <tr>
-                <td colspan="{% if current_user.role == 'admin' %}8{% else %}7{% endif %}" class="text-center text-muted py-5">
+                <td colspan="9" class="text-center text-muted py-5">
                     暂无工作内容
                 </td>
             </tr>
@@ -142,11 +154,51 @@
 </div>
 
 {% if current_user.role == 'admin' %}
+<section class="mt-4" id="dailyWorkRules">
+    <h5>常态工作管理</h5>
+    <p class="text-muted small">内容和班次上下双向同步，更新同一规则的所有待完成任务（含过去日期）。其他已完成记录保留。停用或删除仍只取消今天及以后的待完成任务。</p>
+    <form id="workRuleSearchForm" class="d-flex gap-2 mb-3" role="search">
+    <input type="search" id="workRuleSearch" class="form-control" placeholder="搜索门店、班次、工作内容">
+        <button type="submit" class="btn btn-primary text-nowrap"><i class="bi bi-search me-1"></i>搜索</button>
+    </form>
+    {% for rule in work_rules %}
+    <div class="card mb-3 work-rule-card" data-search="{{ rule.store_name }} {{ shift_labels.get(rule.shift_type, rule.shift_type) }} {{ rule.content }}">
+        <div class="card-body">
+            <div class="fw-bold mb-2">{{ rule.store_name }} · {{ shift_labels.get(rule.shift_type, rule.shift_type) }}
+                <span class="badge {{ 'bg-success' if rule.is_active else 'bg-secondary' }}">{{ '派发中' if rule.is_active else '已停用' }}</span>
+            </div>
+            <div class="small text-muted mb-2">{{ rule.start_date }} 至 {{ rule.end_date or '持续派发' }}</div>
+            <form method="post" action="/daily-store-work/rules/{{ rule.id }}/update">
+                <input type="hidden" name="work_date" value="{{ work_date }}">
+                <input type="hidden" name="store_filter" value="{{ selected_store }}">
+                <select name="shift_type" class="form-select mb-2" aria-label="常态工作班次">
+                    {% for value, label in work_shift_options %}<option value="{{ value }}" {% if rule.shift_type == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+                </select>
+                <textarea name="content" class="form-control mb-2" rows="2" required aria-label="常态工作内容">{{ rule.content }}</textarea>
+                <button class="btn btn-sm btn-outline-primary">保存常态工作</button>
+            </form>
+            <div class="d-flex gap-2 mt-2">
+                {% for action, label in [('stop', '停止派发'), ('delete', '删除常态工作')] %}
+                {% if action == 'delete' or rule.is_active %}
+                <form method="post" action="/daily-store-work/rules/{{ rule.id }}/{{ action }}" onsubmit="return confirm('确认取消该规则今天及以后的待完成工作？历史及已完成记录保留。');">
+                    <input type="hidden" name="work_date" value="{{ work_date }}">
+                    <input type="hidden" name="store_filter" value="{{ selected_store }}">
+                    <button class="btn btn-sm btn-outline-danger">{{ label }}</button>
+                </form>
+                {% endif %}
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+    {% else %}<div class="text-muted">暂无常态工作</div>{% endfor %}
+</section>
+{% endif %}
+
+{% if current_user.role == 'admin' %}
 <div class="modal fade" id="assignWorkModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
         <div class="modal-content">
             <form method="post" action="/daily-store-work/add">
-                <input type="hidden" name="work_date" value="{{ work_date }}">
                 <input type="hidden" name="store_filter" value="{{ selected_store }}">
                 <div class="modal-header bg-primary text-white">
                     <h5 class="modal-title">派发工作</h5>
@@ -162,6 +214,25 @@
                         </div>
                         {% endfor %}
                     </div>
+                    <label class="form-label fw-bold">开始执行日期</label>
+                    <input type="date" class="form-control mb-3" name="work_date" value="{{ work_date }}" required>
+                    <label class="form-label fw-bold">工作所属班次（可多选）</label>
+                    <div class="border rounded p-2 mb-3">
+                        {% for value, label in work_shift_options %}
+                        <div class="form-check form-check-inline">
+                            <input type="checkbox" class="form-check-input" name="shift_types" value="{{ value }}" id="assign_shift_{{ value }}">
+                            <label class="form-check-label" for="assign_shift_{{ value }}">{{ label }}</label>
+                        </div>
+                        {% endfor %}
+                        <div class="form-text">各班次分别派发、分别登记完成。</div>
+                    </div>
+                    <label class="form-label fw-bold">派发方式</label>
+                    <select name="recurrence" class="form-select mb-2">
+                        <option value="once">仅所选日期</option>
+                        <option value="month">本月批量（从所选日期到月底）</option>
+                        <option value="ongoing">一直派发（从所选日期起，直到停用）</option>
+                    </select>
+                    <div class="form-text mb-3">发布常态工作请选择“本月批量”或“一直派发”，填写内容后点击“确认派发”；发布后可在下方“常态工作管理”维护。</div>
                     <label class="form-label fw-bold">工作内容</label>
                     <textarea name="content" class="form-control" rows="5" required></textarea>
                 </div>
@@ -185,7 +256,12 @@
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body">
-                    <div class="alert alert-warning py-2 small">保存后该工作状态会重新变为待完成，并清空完成人。</div>
+                    <div class="alert alert-warning py-2 small">保存后本条工作重置为待完成并清空完成人。常态工作的内容和班次同时同步至对应规则及其余待完成任务。</div>
+                    <label class="form-label">所属班次</label>
+                    <select name="shift_type" id="editWorkShift" class="form-select mb-3">
+                        <option value="">不限班次</option>
+                        {% for value, label in work_shift_options %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+                    </select>
                     <textarea name="content" id="editWorkContent" class="form-control" rows="5" required></textarea>
                 </div>
                 <div class="modal-footer">
@@ -203,6 +279,24 @@
 {% if current_user.role == 'admin' %}
 <script>
 document.addEventListener('DOMContentLoaded', function() {
+    const assignForm = document.querySelector('#assignWorkModal form');
+    assignForm.addEventListener('submit', function(event) {
+        if (!assignForm.querySelector('input[name="shift_types"]:checked')) {
+            event.preventDefault();
+            alert('请至少选择一个工作班次');
+        }
+    });
+    function searchWorkRules() {
+        const keyword = document.getElementById('workRuleSearch').value.trim().toLowerCase();
+        document.querySelectorAll('.work-rule-card').forEach(card => {
+            card.hidden = !card.dataset.search.toLowerCase().includes(keyword);
+        });
+    }
+    document.getElementById('workRuleSearch').addEventListener('input', searchWorkRules);
+    document.getElementById('workRuleSearchForm').addEventListener('submit', function(event) {
+        event.preventDefault();
+        searchWorkRules();
+    });
     const editModal = document.getElementById('editWorkModal');
     if (!editModal) return;
     editModal.addEventListener('show.bs.modal', function(event) {
@@ -211,6 +305,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const content = button.getAttribute('data-content') || '';
         document.getElementById('editWorkForm').action = `/daily-store-work/${itemId}/update`;
         document.getElementById('editWorkContent').value = content;
+        document.getElementById('editWorkShift').value = button.getAttribute('data-shift') || '';
     });
 });
 </script>

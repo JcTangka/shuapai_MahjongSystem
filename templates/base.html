@@ -221,9 +221,16 @@
                 </li>
 
                 <li>
-                    <a href="/handover-sync?store={{ current_store }}" class="nav-link {% if page_name == 'handover_sync' %}active{% endif %}" >
-                        <i class="bi bi-list-check"></i> 待办及信息同步
+                    <a href="#storeCollaborationMenu" class="nav-link" data-bs-toggle="collapse" aria-controls="storeCollaborationMenu" aria-expanded="{{ 'true' if page_name in ['handover_sync', 'information_sync', 'lost_property'] else 'false' }}">
+                        <i class="bi bi-people"></i> 门店信息协作
                     </a>
+                    <div id="storeCollaborationMenu" class="collapse {% if page_name in ['handover_sync', 'information_sync', 'lost_property'] %}show{% endif %}">
+                        <ul class="list-unstyled ps-3">
+                            <li><a href="/handover-sync?store={{ current_store | urlencode }}" class="nav-link {% if page_name == 'handover_sync' %}active{% endif %}"><i class="bi bi-journal-text"></i> 客户/门店备注记录</a></li>
+                            <li><a href="/information-sync" class="nav-link {% if page_name == 'information_sync' %}active{% endif %}"><i class="bi bi-megaphone"></i> 信息同步</a></li>
+                            <li><a href="/lost-property?store={{ current_store | urlencode }}" class="nav-link {% if page_name == 'lost_property' %}active{% endif %}"><i class="bi bi-box-seam"></i> 遗失物品登记</a></li>
+                        </ul>
+                    </div>
                 </li>
                 <li>
                     <a class="nav-link {% if page_name == 'brand_blacklist' %}active{% endif %}" href="/brand-blacklist">
@@ -248,8 +255,8 @@
                     </a>
                     <div id="storeWorkMenu" class="collapse {% if page_name in ['daily_store_work', 'store_attendance'] %}show{% endif %}">
                         <ul class="list-unstyled ps-3">
-                            <li><a href="/daily-store-work" class="nav-link {% if page_name == 'daily_store_work' %}active{% endif %}">当天门店工作内容</a></li>
-                            <li><a href="/store-attendance{% if current_store %}?store={{ current_store | urlencode }}{% endif %}" class="nav-link {% if page_name == 'store_attendance' %}active{% endif %}">到店打卡满勤活动</a></li>
+                            <li><a href="/daily-store-work" class="nav-link {% if page_name == 'daily_store_work' %}active{% endif %}"><i class="bi bi-clipboard2-check"></i> 当天门店工作内容</a></li>
+                            <li><a href="/store-attendance{% if current_store %}?store={{ current_store | urlencode }}{% endif %}" class="nav-link {% if page_name == 'store_attendance' %}active{% endif %}"><i class="bi bi-calendar-check"></i> 到店打卡满勤活动</a></li>
                         </ul>
                     </div>
                 </li>
@@ -496,7 +503,7 @@
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
                 <div class="modal-header bg-info text-dark">
-                    <h5 class="modal-title" id="dutyHandoverNoticeTitle">待办及信息同步提示</h5>
+                    <h5 class="modal-title" id="dutyHandoverNoticeTitle">客户/门店备注记录提示</h5>
                 </div>
                 <div class="modal-body text-start py-4 fs-5" id="dutyHandoverNoticeMsg" style="white-space: pre-line;"></div>
                 <div class="modal-footer d-flex gap-2">
@@ -677,6 +684,9 @@
         });
     </script>
 
+{% if current_user and current_user.is_active and current_user.role != 'admin' and not current_user.must_change_password and current_user.employment_status != 'resigned' %}
+{% include "information_sync_prompt.html" %}
+{% endif %}
 {% block scripts %}{% endblock %}
 </body>
 </html>
