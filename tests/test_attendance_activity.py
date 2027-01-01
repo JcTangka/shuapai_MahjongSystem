@@ -92,16 +92,40 @@ class AttendanceTests(unittest.TestCase):
         self.save('create', amounts=['NaN','30'])
         self.assertEqual(self.activity(), [])
 
-    def test_store_permission_for_read_and_write(self):
-        with patch.object(main, '_get_employee_duty_store_names_for_date', return_value=['乙店']):
-            with self.assertRaises(HTTPException) as exc:
-                self.save('create', user=self.staff)
-            self.assertEqual(exc.exception.status_code, 403)
-            request = Request({'type':'http','method':'GET','path':'/store-attendance','query_string':b'', 'headers':[], 'app':main.app,'router':main.app.router})
-            with Session(self.engine) as session, self.assertRaises(HTTPException):
-                asyncio.run(main.store_attendance_page(request, '甲店', '2026-11', '', session, self.staff))
-            self.save('create', user=self.staff, store='乙店')
-            self.assertEqual(self.activity()[0].store_name, '乙店')
+    def test_staff_without_duty_can_read_and_manage_all_active_stores(self):
+        request = Request({'type':'http','method':'GET','path':'/store-attendance','query_string':b'', 'headers':[], 'app':main.app,'router':main.app.router})
+        with patch.object(main, '_get_employee_duty_store_names_for_date', return_value=[]):
+            for store in ['甲店', '乙店']:
+                self.save('create', user=self.staff, store=store)
+                self.save('enable', 1, user=self.staff, store=store)
+                self.save('rules', 2, user=self.staff, store=store, counts=['3'], amounts=['8.88'])
+                self.save('disable', 3, user=self.staff, store=store)
+                with Session(self.engine) as session:
+                    response = asyncio.run(main.store_attendance_page(request, store, '2026-11', '', session, self.staff))
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.context['store_options'], ['甲店', '乙店'])
+            activities = self.activity()
+            self.assertEqual(len(activities), 2)
+            for activity in activities:
+                self.assertFalse(activity.enabled)
+                self.assertEqual(activity.updated_by, self.staff.display_name)
+                self.assertEqual(json.loads(activity.rules_json), [{'count':3,'cents':888}])
+
+    def test_unknown_store_is_still_rejected(self):
+        with self.assertRaises(HTTPException) as exc:
+            self.save('create', user=self.staff, store='不存在的店')
+        self.assertEqual(exc.exception.status_code, 403)
+        self.assertEqual(self.activity(), [])
+
+    def test_anonymous_users_must_log_in(self):
+        request = Request({'type':'http','method':'GET','path':'/store-attendance','query_string':b'', 'headers':[]})
+        with Session(self.engine) as session:
+            page = asyncio.run(main.store_attendance_page(request, '甲店', '2026-11', '', session, None))
+            save = asyncio.run(main.save_store_attendance(store='甲店', month='2026-11', action='create', session=session, user=None))
+        for response in [page, save]:
+            self.assertEqual(response.status_code, 303)
+            self.assertTrue(response.headers['location'].startswith('/login'))
+        self.assertEqual(self.activity(), [])
 
     def test_render_progress_and_navigation(self):
         self.save('create')

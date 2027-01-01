@@ -11751,17 +11751,18 @@ def _store_wechat_restriction_pending_contacts(
     if not pending_candidates:
         return {}
 
-    wechat_ids = sorted({wechat_id for _, wechat_id in pending_candidates})
+    # 微信号按大小写不敏感匹配；保留候选记录原始键，供页面和交接校验使用。
+    wechat_keys = sorted({wechat_id.strip().lower() for _, wechat_id in pending_candidates})
     customers = session.exec(
-        select(Customer).where(Customer.wechat_id.in_(wechat_ids))
+        select(Customer).where(func.lower(func.trim(Customer.wechat_id)).in_(wechat_keys))
     ).all()
-    customer_id_by_wechat = {
-        _normalize_text(customer.wechat_id): customer.id
+    wechat_key_by_customer_id = {
+        customer.id: _normalize_text(customer.wechat_id).lower()
         for customer in customers
         if customer.id is not None and _normalize_text(customer.wechat_id)
     }
-    customer_ids = sorted({customer_id for customer_id in customer_id_by_wechat.values() if customer_id})
-    completed_store_customer_keys = set()
+    customer_ids = sorted(wechat_key_by_customer_id)
+    completed_store_wechat_keys = set()
     if customer_ids:
         links = session.exec(
             select(CustomerStoreLink).where(
@@ -11770,18 +11771,15 @@ def _store_wechat_restriction_pending_contacts(
                 CustomerStoreLink.in_group_chat == True,
             )
         ).all()
-        completed_store_customer_keys = {
-            (_normalize_text(link.store_name), link.customer_id)
+        completed_store_wechat_keys = {
+            (_normalize_text(link.store_name), wechat_key_by_customer_id[link.customer_id])
             for link in links
         }
 
     return {
         key: item
         for key, item in pending_candidates.items()
-        if (
-            key[0],
-            customer_id_by_wechat.get(key[1]),
-        ) not in completed_store_customer_keys
+        if (key[0], key[1].strip().lower()) not in completed_store_wechat_keys
     }
 
 
@@ -29394,11 +29392,8 @@ from attendance_activity import month_bounds, parse_rules, display_rules, attend
 
 
 def _attendance_stores(session, user):
-    active = get_active_store_name_list(session)
-    if user.role == "admin":
-        return active
-    duty = _get_employee_duty_store_names_for_date(session, user.id, date.today())
-    return [name for name in active if name in duty]
+    # 活动对所有已登录员工开放，不受当天带店范围限制。
+    return get_active_store_name_list(session)
 
 
 def _attendance_redirect(store, month, **message):

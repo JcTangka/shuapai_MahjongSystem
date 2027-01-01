@@ -60,7 +60,7 @@
     {% else %}<tr><td colspan="4" class="text-center text-muted py-4">所选门店、月份及搜索条件下暂无到店用户</td></tr>{% endfor %}
     </tbody>
 </table></div>
-{% else %}<div class="alert alert-info">暂无可管理的门店，请先开始带店后查看。</div>{% endif %}
+{% else %}<div class="alert alert-info">暂无启用的门店。</div>{% endif %}
 <template id="rule-template">
     <div class="rule-row d-flex flex-wrap align-items-center gap-2 mb-2">
         <span>本月到店</span><input name="counts" type="number" min="1" max="999999" step="1" aria-label="到店次数" class="form-control w-auto" required>

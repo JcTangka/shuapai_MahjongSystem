@@ -63,6 +63,34 @@ class ContactDutyTests(unittest.TestCase):
         self.s.commit()
         self.assertEqual(self.check(), [])
 
+    def test_pending_invitation_matches_wechat_case_insensitively(self):
+        self.game.player_1_wechat = 'keepintouchMgal'
+        self.s.add(self.game)
+        customer = Customer(nickname='顾客甲', wechat_id='keepintouchMgAl')
+        self.s.add(customer)
+        self.s.flush()
+        link = CustomerStoreLink(customer_id=customer.id, store_name='A店', in_group_chat=False)
+        self.s.add(link)
+        self.s.add(ContactCustomerFollowup(wechat_id='keepintouchMgal', in_group_chat=True))
+        self.s.commit()
+        self.close_event()
+        self.assertTrue(self.page()[0]['restriction_pending'])
+        self.assertTrue(self.check())
+
+        # 其他门店已邀请不能解除当前门店的待补拉状态。
+        self.s.add(CustomerStoreLink(customer_id=customer.id, store_name='B店', in_group_chat=True))
+        self.s.commit()
+        self.assertTrue(self.page()[0]['restriction_pending'])
+
+        link.in_group_chat = True
+        self.s.add(link)
+        self.s.commit()
+        row = self.page()[0]
+        self.assertFalse(row['restriction_pending'])
+        self.assertEqual(row['restriction_remark'], '')
+        self.assertTrue(row['in_group_chat'])
+        self.assertEqual(self.check(), [])
+
     def test_unrelated_manager_never_notified_or_blocked(self):
         for closed in (False, True):
             if closed: self.close_event()
